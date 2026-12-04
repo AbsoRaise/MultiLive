@@ -21,13 +21,19 @@ async function main() {
   process.on('SIGINT', onStop);
   process.on('SIGTERM', onStop);
   try {
-    console.log('正在通过 localhost.run 启动临时 HTTPS 隧道。页面和信令将开放到公网，屏幕仍需你在浏览器中授权分享。');
+    console.log('正在通过 Pinggy 启动临时 HTTPS 隧道。页面和信令将开放到公网，屏幕仍需你在浏览器中授权分享。');
     await runPublicShare({
       signal: stop.signal,
       staticRoot: fileURLToPath(webDist),
       stunUrls: process.env.STUN_URLS?.trim() || undefined,
+      turnUrls: process.env.TURN_URLS,
+      turnSecret: process.env.TURN_SECRET,
+      warning(minutes) {
+        console.warn(`Pinggy 临时公网入口约 ${minutes} 分钟后到期，届时本次房间会关闭。`);
+      },
       ready(origin) {
         console.log(`\nMultiLive 临时公网入口：${origin}`);
+        console.log('免费隧道单次约 60 分钟，访客首次访问需确认 Pinggy 提示页。');
         console.log('打开此地址创建房间，从「邀请成员」复制完整链接。保持此窗口运行，Ctrl+C 结束分享。');
         if (!args.includes('--no-open')) openBrowser(origin);
       },

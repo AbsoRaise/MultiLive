@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
@@ -5,7 +6,9 @@ import type { Session } from '@multi-live/protocol';
 import { runPublicShare } from './public-share.ts';
 import { verifyPublicHealth, verifySignalUpgrade } from './public-probe.ts';
 
-const publicOrigin = 'https://test-room-123.lhr.life';
+const publicOrigin = 'https://test-room-123.run.pinggy-free.link';
+const turnUrls = 'turn:turn.example.org:3478, turns:turn.example.org:5349';
+const turnSecret = 'test-only-turn-secret';
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -20,6 +23,9 @@ describe('public share', () => {
   function harness(options: {
     verifyHealth?: (origin: string, proof: string, signal: AbortSignal) => Promise<void>;
     verifySignal?: (origin: string, signal: AbortSignal, local: string) => Promise<void>;
+    expiresAt?: number;
+    turnUrls?: string;
+    turnSecret?: string;
   } = {}) {
     const control = new AbortController();
     aborts.push(control);
@@ -30,7 +36,7 @@ describe('public share', () => {
     const proxy = {
       open: vi.fn(async (port: number) => {
         local.resolve(`http://127.0.0.1:${port}`);
-        return { origin: publicOrigin, signal: failure.signal, stop };
+        return { origin: publicOrigin, signal: failure.signal, stop, expiresAt: options.expiresAt ?? Date.now() + 60 * 60_000 };
       }),
       verifyHealth: vi.fn(options.verifyHealth ?? (async (_origin, proof) => {
         const origin = await local.promise;
@@ -49,20 +55,27 @@ describe('public share', () => {
       }),
     };
     const published = deferred<string>();
+    const warning = vi.fn();
     ready.mockImplementationOnce(published.resolve);
-    const completion = runPublicShare({ signal: control.signal, ready, proxy, stunUrls: 'stun:stun.example.org:3478' });
+    const completion = runPublicShare({
+      signal: control.signal, ready, proxy, warning, stunUrls: 'stun:stun.example.org:3478',
+      turnUrls: options.turnUrls, turnSecret: options.turnSecret,
+    });
     void completion.catch(() => undefined);
-    return { local, ready, published, completion, stop, proxy, control, failure };
+    return { local, ready, published, completion, stop, proxy, control, failure, warning };
   }
 
-  it('verifies HTTPS before WSS and publishes only after the real signal route upgrades', async () => {
+  it.each([false, true])('verifies HTTPS and WSS before publishing with optional TURN: %s', async (withTurn) => {
     const checking = deferred<void>();
     const proceed = deferred<void>();
-    const run = harness({ verifySignal: async (origin, signal, local) => {
-      await verifySignalUpgrade(new URL('/api/signal', local.replace(/^http:/, 'ws:')), origin, signal);
-      checking.resolve();
-      await proceed.promise;
-    } });
+    const run = harness({
+      ...(withTurn ? { turnUrls, turnSecret } : {}),
+      verifySignal: async (origin, signal, local) => {
+        await verifySignalUpgrade(new URL('/api/signal', local.replace(/^http:/, 'ws:')), origin, signal);
+        checking.resolve();
+        await proceed.promise;
+      },
+    });
     await checking.promise;
     expect(run.ready).not.toHaveBeenCalled();
     expect(run.proxy.verifyHealth).toHaveBeenCalledWith(publicOrigin, expect.any(String), expect.any(AbortSignal));
@@ -88,7 +101,18 @@ describe('public share', () => {
       const message = once(ws, 'message');
       ws.send(JSON.stringify({ type: 'hello', roomId: guest.roomId, sessionToken: guest.sessionToken }));
       const [data] = await message;
-      expect(JSON.parse(data.toString())).toMatchObject({ type: 'welcome', iceServers: [{ urls: ['stun:stun.example.org:3478'] }] });
+      const welcome = JSON.parse(data.toString());
+      expect(welcome.type).toBe('welcome');
+      expect(welcome.iceServers).toHaveLength(withTurn ? 2 : 1);
+      expect(welcome.iceServers[0]).toEqual({ urls: ['stun:stun.example.org:3478'] });
+      if (withTurn) {
+        const relay = welcome.iceServers[1];
+        expect(relay.urls).toEqual(['turn:turn.example.org:3478', 'turns:turn.example.org:5349']);
+        expect(relay.username).toMatch(new RegExp(`^\\d+:${guest.memberId}$`));
+        expect(relay.credential).toBe(createHmac('sha1', turnSecret).update(relay.username).digest('base64'));
+        expect(data.toString()).not.toContain(turnSecret);
+      }
+      expect(welcome).not.toHaveProperty('tunnelMinutes');
       const closed = once(ws, 'close');
       run.control.abort();
       await run.completion;
@@ -96,6 +120,35 @@ describe('public share', () => {
       expect(run.stop).toHaveBeenCalledTimes(1);
       await expect(fetch(`${local}/api/health`)).rejects.toThrow();
     } finally { ws.terminate(); }
+  });
+
+  it('rejects TURN URLs without a secret before opening the tunnel', async () => {
+    const run = harness({ turnUrls, verifyHealth: async () => { throw new Error('Unexpected health probe'); } });
+    await expect(run.completion).rejects.toThrow('TURN_SECRET');
+    expect(run.proxy.open).not.toHaveBeenCalled();
+    expect(run.ready).not.toHaveBeenCalled();
+  });
+
+  it('notifies the terminal and authenticated room users, including late arrivals', async () => {
+    const run = harness({ expiresAt: Date.now() + 3 * 60_000 + 30_000 });
+    await run.published.promise;
+    expect(run.warning).toHaveBeenCalledExactlyOnceWith(4);
+    const local = await run.local.promise;
+    const response = await fetch(`${local}/api/rooms`, { method: 'POST',
+      headers: { origin: publicOrigin, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Late arrival' }) });
+    const session = await response.json() as Session;
+    const ws = new WebSocket(`${local.replace(/^http:/, 'ws:')}/api/signal`, { origin: publicOrigin });
+    try {
+      await once(ws, 'open');
+      const message = once(ws, 'message');
+      ws.send(JSON.stringify({ type: 'hello', roomId: session.roomId, sessionToken: session.sessionToken }));
+      const [data] = await message;
+      expect(JSON.parse(data.toString())).toMatchObject({ type: 'welcome', tunnelMinutes: 4 });
+    } finally {
+      ws.terminate();
+      run.control.abort();
+      await run.completion;
+    }
   });
 
   it.each(['HTTPS', 'WSS'] as const)('does not publish on a %s probe failure or start another tunnel', async (stage) => {

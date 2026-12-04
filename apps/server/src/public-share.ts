@@ -2,8 +2,9 @@ import { randomBytes } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { readConfig } from '#config';
 import { buildServer } from '#server';
-import { openLocalhostRun } from './localhost-run.ts';
-import type { PublicTunnel } from './localhost-run.ts';
+import { openPinggy } from './pinggy.ts';
+import type { PublicTunnel } from './pinggy.ts';
+import { scheduleTunnelReminders } from './tunnel-reminders.ts';
 import { verifyPublicHealth, verifyPublicSignal } from './public-probe.ts';
 
 type TunnelProvider = {
@@ -12,7 +13,7 @@ type TunnelProvider = {
   verifySignal: (origin: string, signal: AbortSignal) => Promise<void>;
 };
 
-const defaultProxy: TunnelProvider = { open: openLocalhostRun, verifyHealth: verifyPublicHealth, verifySignal: verifyPublicSignal };
+const defaultProxy: TunnelProvider = { open: openPinggy, verifyHealth: verifyPublicHealth, verifySignal: verifyPublicSignal };
 const defaultStun = 'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302';
 
 function waitForAbort(signal: AbortSignal) {
@@ -20,20 +21,24 @@ function waitForAbort(signal: AbortSignal) {
   return new Promise<void>((resolve) => { addAbortListener(signal, () => resolve()); });
 }
 
-export async function runPublicShare({ signal, ready, staticRoot, proxy = defaultProxy, stunUrls = defaultStun }: {
+export async function runPublicShare({ signal, ready, staticRoot, proxy = defaultProxy, stunUrls = defaultStun, turnUrls, turnSecret, warning }: {
   signal: AbortSignal;
   ready: (origin: string) => void;
   staticRoot?: string;
   proxy?: TunnelProvider;
   stunUrls?: string;
+  turnUrls?: string;
+  turnSecret?: string;
+  warning?: (minutes: number) => void;
 }) {
   if (signal.aborted) return;
-  const config = readConfig({ STUN_URLS: stunUrls }, false);
+  const config = readConfig({ STUN_URLS: stunUrls, TURN_URLS: turnUrls, TURN_SECRET: turnSecret }, false);
   const healthProof = randomBytes(16).toString('hex');
   // Never trust forwarded headers as the browser origin, or expose a pre-existing local server.
   let publicOrigin: string | undefined;
-  const { app } = await buildServer({ ...config, allowsOrigin: (origin) => origin === publicOrigin }, staticRoot, healthProof);
+  const { app, warnTunnelExpiration } = await buildServer({ ...config, allowsOrigin: (origin) => origin === publicOrigin }, staticRoot, healthProof);
   let tunnel: PublicTunnel | undefined;
+  let stopReminders: (() => void) | undefined;
   const deadline = AbortSignal.timeout(60_000);
   const startup = AbortSignal.any([signal, deadline]);
   let phase: 'address' | 'health' | 'signal' | 'running' = 'address';
@@ -54,6 +59,10 @@ export async function runPublicShare({ signal, ready, staticRoot, proxy = defaul
     checking.throwIfAborted();
     phase = 'running';
     ready(tunnel.origin);
+    stopReminders = scheduleTunnelReminders(tunnel.expiresAt, (minutes) => {
+      warnTunnelExpiration(minutes);
+      warning?.(minutes);
+    });
     await waitForAbort(AbortSignal.any([signal, tunnel.signal]));
     if (!signal.aborted) tunnel.signal.throwIfAborted();
   } catch (error) {
@@ -62,10 +71,11 @@ export async function runPublicShare({ signal, ready, staticRoot, proxy = defaul
     if (phase === 'health') throw new Error('未通过公网 HTTPS 健康检查，请检查隧道和网络。', { cause: error });
     if (phase === 'signal') throw new Error('HTTPS 已验证，但公网 WSS 信令未通过，请检查 WebSocket 转发。', { cause: error });
     if (phase === 'address' && deadline.aborted && error === startup.reason) {
-      throw new Error('启动超时（60 秒）：未获得 localhost.run 临时地址。', { cause: error });
+      throw new Error('启动超时（60 秒）：未获得 Pinggy 临时地址。', { cause: error });
     }
     throw error;
   } finally {
+    stopReminders?.();
     for (const socket of app.websocketServer.clients) socket.terminate();
     const closing = app.close();
     app.server.closeAllConnections();

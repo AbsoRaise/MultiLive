@@ -7,13 +7,14 @@ vi.mock('node:fs', () => ({ statSync: () => ({ isFile: () => true }) }));
 
 const originalArgs = process.argv;
 const originalExitCode = process.exitCode;
-const origin = 'https://example.lhr.life';
+const origin = 'https://example.run.pinggy-free.link';
 
 beforeEach(() => {
   vi.resetModules();
   vi.clearAllMocks();
   vi.spyOn(console, 'log').mockImplementation(() => undefined);
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   launch.mockReturnValue({ on: vi.fn(), unref: vi.fn() });
   share.mockImplementation(async ({ ready }: { ready: (origin: string) => void }) => ready(origin));
 });
@@ -21,6 +22,7 @@ beforeEach(() => {
 afterEach(() => {
   process.argv = originalArgs;
   process.exitCode = originalExitCode;
+  vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
 
@@ -31,6 +33,26 @@ it.each([false, true])('uses the default tunnel with no provider option, no-open
   expect(share.mock.calls[0][0]).not.toHaveProperty('proxy');
   expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`临时公网入口：${origin}`));
   expect(launch).toHaveBeenCalledTimes(noOpen ? 0 : 1);
+});
+
+it('passes the configured TURN URLs and secret to temporary sharing', async () => {
+  vi.stubEnv('TURN_URLS', 'turn:turn.example.org:3478, turns:turn.example.org:5349');
+  vi.stubEnv('TURN_SECRET', 'test-only-turn-secret');
+  process.argv = ['node', 'share-cli.ts', '--no-open'];
+  await import('./share-cli.ts');
+  expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    turnUrls: 'turn:turn.example.org:3478, turns:turn.example.org:5349',
+    turnSecret: 'test-only-turn-secret',
+  }));
+});
+
+it('prints the tunnel expiration reminder without automatically opening a browser', async () => {
+  share.mockImplementation(async ({ warning }: { warning: (minutes: number) => void }) => warning(5));
+  process.argv = ['node', 'share-cli.ts', '--no-open'];
+  await import('./share-cli.ts');
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Pinggy'));
+  expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('约 5 分钟'));
+  expect(launch).not.toHaveBeenCalled();
 });
 
 it('rejects the removed provider flag without starting a tunnel', async () => {

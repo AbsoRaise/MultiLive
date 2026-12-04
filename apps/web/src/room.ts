@@ -33,7 +33,7 @@ type PeerSlot = {
   applying: boolean;
 };
 
-export type RoomSnapshot = { online: boolean; members: Member[]; shares: RemoteShare[]; chat: ChatMessage[]; chatError: string; pressure: boolean; error: string };
+export type RoomSnapshot = { online: boolean; members: Member[]; shares: RemoteShare[]; chat: ChatMessage[]; chatError: string; pressure: boolean; error: string; tunnelMinutes?: number };
 export const emptyRoom: RoomSnapshot = { online: false, members: [], shares: [], chat: [], chatError: '', pressure: false, error: '' };
 
 export class SharingError extends Error {
@@ -106,7 +106,7 @@ export class Room {
         case 'welcome':
           this.iceServers = message.iceServers;
           this.version = -1;
-          this.update({ online: true, error: '', chat: message.chat ?? [], chatError: '' });
+          this.update({ online: true, error: '', chat: message.chat ?? [], chatError: '', tunnelMinutes: message.tunnelMinutes });
           this.updateMembers(message.members, message.version);
           if (this.capture) void this.admitShare(this.approvedOverflow).then(() => {
             if (this.socket === ws) this.refreshOutgoing();
@@ -117,6 +117,7 @@ export class Room {
           });
           break;
         case 'chat': this.update({ chat: [...this.snapshot.chat, message.message].slice(-CHAT_HISTORY_LIMIT), chatError: '' }); break;
+        case 'tunnel_expiring': this.update({ tunnelMinutes: message.minutes }); break;
         case 'chat_error': this.update({ chatError: message.message }); break;
         case 'members': this.updateMembers(message.members, message.version); break;
         case 'signal': {

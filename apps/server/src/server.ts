@@ -86,12 +86,12 @@ function membersOf(room: Room): Member[] {
   }));
 }
 
-function broadcastMembers(room: Room, welcome?: { socket: WebSocket; iceServers: IceServer[] }) {
+function broadcastMembers(room: Room, welcome?: { socket: WebSocket; iceServers: IceServer[]; tunnelMinutes?: number }) {
   const version = ++room.version;
   const members = membersOf(room);
   const message: ServerMessage = { type: 'members', version, members };
   if (welcome) {
-    send(welcome.socket, { type: 'welcome', version, members, iceServers: welcome.iceServers, chat: room.chat });
+    send(welcome.socket, { type: 'welcome', version, members, iceServers: welcome.iceServers, chat: room.chat, tunnelMinutes: welcome.tunnelMinutes });
   }
   for (const { connection } of room.members.values()) {
     if (connection) send(connection.socket, message);
@@ -134,6 +134,15 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
 
   const rooms = new Map<string, Room>();
   const sockets = new Map<WebSocket, boolean>();
+  let tunnelMinutes: number | undefined;
+  function warnTunnelExpiration(minutes: number) {
+    tunnelMinutes = minutes;
+    for (const room of rooms.values()) {
+      for (const member of room.members.values()) {
+        if (member.connection) send(member.connection.socket, { type: 'tunnel_expiring', minutes });
+      }
+    }
+  }
 
   function allowedOrigin(request: FastifyRequest) {
     const { origin, host } = request.headers;
@@ -299,7 +308,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
         member.connection = { id: randomUUID(), socket };
         session = { room, member };
         previous?.close(4001, 'Session replaced');
-        broadcastMembers(room, { socket, iceServers: config.iceServers(member.id) });
+        broadcastMembers(room, { socket, iceServers: config.iceServers(member.id), tunnelMinutes });
         return;
       }
 
@@ -400,5 +409,5 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
   });
 
   if (staticRoot) await app.register(fastifyStatic, { root: staticRoot });
-  return { app };
+  return { app, warnTunnelExpiration };
 }

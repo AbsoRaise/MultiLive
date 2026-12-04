@@ -49,7 +49,8 @@ type Source = { from: string; fromConnectionId: string };
 type Subscription = Source & { shareId: string; requestId: number };
 export type ChatMessage = { id: string; author: { id: string; name: string }; text: string; sentAt: number };
 export type ServerMessage =
-  | { type: 'welcome'; version: number; members: Member[]; iceServers: IceServer[]; chat: ChatMessage[] }
+  | { type: 'welcome'; version: number; members: Member[]; iceServers: IceServer[]; chat: ChatMessage[]; tunnelMinutes?: number }
+  | { type: 'tunnel_expiring'; minutes: number }
   | { type: 'chat'; message: ChatMessage }
   | { type: 'chat_error'; message: string }
   | { type: 'members'; version: number; members: Member[] }
