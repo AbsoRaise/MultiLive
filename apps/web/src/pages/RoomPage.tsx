@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import type { Session } from '@multi-live/protocol';
 import { Avatar, Brand, Icon, Modal } from '../components/ui';
+import { ConnectionDiagnostics } from '../features/room/ConnectionDiagnostics';
 import { InviteDialog } from '../features/room/InviteDialog';
 import { ShareStage } from '../features/room/ShareStage';
 import { RoomSidebar } from '../features/room/RoomSidebar';
@@ -14,6 +15,7 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
     confirmOverflow, cancelOverflow, startCapture, stopCapture, leave,
   } = useRoom(session);
   const [inviteOpen, setInviteOpen] = useState(false);
+  const [diagnostics, setDiagnostics] = useState<{ memberId?: string } | null>(null);
   const [tab, setTab] = useState<SidebarTab>('chat');
   const sidebar = useRef<HTMLElement>(null);
   const self = members.find((member) => member.id === session.memberId) ?? { id: session.memberId, name: '你', shareId: null };
@@ -24,9 +26,10 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
   return <div className="app-page">
     <header className="app-header">
       <Brand/>
-      <span className={`connection${state.online && !state.pressure ? '' : ' limited'}`} role="status">
-        <i/>{state.online ? '房间已连接' : '房间未连接'}<Icon name="route" size={16}/>
-      </span>
+      <button type="button" className={`connection${state.online && !state.pressure ? '' : ' limited'}`}
+        aria-label="连接诊断" aria-haspopup="dialog" onClick={() => setDiagnostics({})}>
+        <i/><span role="status">{state.online ? '房间已连接' : '房间未连接'}</span><span>· 连接诊断</span><Icon name="route" size={16}/>
+      </button>
     </header>
 
     <main className="room-shell">
@@ -53,7 +56,8 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
         {notice && <p>{notice}<button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setNotice('')}><Icon name="close" size={15}/></button></p>}
       </div>
       <div className="workspace">
-        <ShareStage room={connection} shares={state.shares} self={self} local={local} shareCount={shareCount} overflowCount={overflowCount} alone={members.length < 2} onNotice={setNotice}/>
+        <ShareStage room={connection} shares={state.shares} self={self} local={local} shareCount={shareCount}
+          overflowCount={overflowCount} alone={members.length < 2} onNotice={setNotice} onDiagnostics={(memberId) => setDiagnostics({ memberId })}/>
         <RoomSidebar panelRef={sidebar} tab={tab} onTab={setTab} members={members} selfId={session.memberId}
           chat={state.chat} chatError={state.chatError} online={state.online} onSend={(text) => connection?.sendChat(text) ?? false}/>
       </div>
@@ -75,6 +79,7 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
     </footer>
 
     {inviteOpen && link && <InviteDialog link={link} onClose={() => setInviteOpen(false)}/>}
+    {diagnostics && <ConnectionDiagnostics state={state} focusMember={diagnostics.memberId} onClose={() => setDiagnostics(null)}/>}
     {confirmOverflow && <Modal title={`当前已有 ${STANDARD_SHARES} 路标准共享`} icon="alert" onClose={cancelOverflow}>
       <p>继续后不保证共享质量。其他成员可按需观看。连接或设备负载偏高时，优先保护已在播放的画面。</p>
       <div className="modal-actions">

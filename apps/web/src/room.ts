@@ -1,29 +1,35 @@
 import { CHAT_HISTORY_LIMIT, CHAT_TEXT_LIMIT } from '@multi-live/protocol';
-import type { ChatMessage, ClientMessage, Member, Quality, QualityReason, ServerMessage, Session } from '@multi-live/protocol';
+import type { ChatMessage, ClientMessage, Member, Quality, ServerMessage, Session } from '@multi-live/protocol';
 import { wantedQuality } from './watch-quality';
 import type { WatchQuality } from './watch-quality';
 import { Peer } from './peer';
+import { ConnectionStats, receivedVideoStatus } from './connection-diagnostics';
+import type { ConnectionSample, ConnectionState, PlaybackIssue, VideoState } from './connection-diagnostics';
 import { MediaHealth } from './media-health';
 import { allocateQuality, DEFAULT_BUDGET, PressureGate, qualityRank, SAMPLE_MS, summarizeHealth } from './quality-policy';
 import type { Flow } from './quality-policy';
 
 type Request = { shareId: string; requestId: number; quality: Quality };
-export type RemoteShare = {
+type Incoming = Omit<VideoState, 'active'> & { shareId: string; pending: boolean; rejected: boolean };
+export type PeerDiagnostic = {
   member: Member;
-  shareId: string;
-  stream: MediaStream;
-  mediaState: RTCPeerConnectionState;
-  wanted: WatchQuality;
-  applied: Quality;
-  pending: boolean;
-  rejected: boolean;
-  restriction?: QualityReason;
-  senderReason?: QualityReason;
+  connection: ConnectionState;
+  stats: ConnectionSample | null;
+  videoStatus: string | null;
+  sending: Quality | null;
 };
-type Incoming = Omit<RemoteShare, 'member' | 'stream' | 'mediaState'>;
+export type RemoteShare = Incoming & {
+  member: Member;
+  stream: MediaStream;
+  active: boolean;
+  diagnostic: PeerDiagnostic;
+};
 type PeerSlot = {
   peer: Peer;
   health: MediaHealth;
+  diagnostics: ConnectionStats;
+  stats: ConnectionSample | null;
+  negotiationFailed?: boolean;
   connectionId: string;
   incoming: Incoming | null;
   requested: Request | null;
@@ -33,8 +39,23 @@ type PeerSlot = {
   applying: boolean;
 };
 
-export type RoomSnapshot = { online: boolean; members: Member[]; shares: RemoteShare[]; chat: ChatMessage[]; chatError: string; pressure: boolean; error: string; tunnelMinutes?: number };
-export const emptyRoom: RoomSnapshot = { online: false, members: [], shares: [], chat: [], chatError: '', pressure: false, error: '' };
+export type RoomSnapshot = {
+  online: boolean;
+  members: Member[];
+  shares: RemoteShare[];
+  diagnostics: PeerDiagnostic[];
+  relayConfigured: boolean;
+  relayOnly: boolean;
+  chat: ChatMessage[];
+  chatError: string;
+  pressure: boolean;
+  error: string;
+  tunnelMinutes?: number;
+};
+export const emptyRoom: RoomSnapshot = {
+  online: false, members: [], shares: [], diagnostics: [], relayConfigured: false, relayOnly: false,
+  chat: [], chatError: '', pressure: false, error: '',
+};
 
 export class SharingError extends Error {
   constructor(message: string, readonly needsConfirmation = false) { super(message); }
@@ -75,13 +96,32 @@ export class Room {
     if (this.stopped) return;
     this.snapshot = { ...this.snapshot, pressure: this.hasPressure(), ...update };
     const shares: RemoteShare[] = [];
+    const diagnostics: PeerDiagnostic[] = [];
+    const sharing = Boolean(this.self()?.shareId);
     for (const member of this.snapshot.members) {
+      if (member.id === this.session.memberId || !member.online || (!sharing && !member.shareId)) continue;
       const slot = this.peers.get(member.id);
-      if (slot?.incoming && member.shareId === slot.incoming.shareId) {
-        shares.push({ ...slot.incoming, member, stream: slot.peer.remote, mediaState: slot.peer.state });
-      }
+      const pc = slot?.peer.pc;
+      const connected = pc?.connectionState === 'connected';
+      const stats = connected ? slot?.stats ?? null : null;
+      const incoming = member.shareId === slot?.incoming?.shareId ? slot?.incoming : null;
+      const active = Boolean(incoming && incoming.applied !== 'off' && slot?.peer.remote.getVideoTracks()
+        .some((track) => !track.muted && track.readyState === 'live'));
+      const diagnostic: PeerDiagnostic = {
+        member, stats,
+        connection: {
+          state: pc?.connectionState ?? 'unavailable', iceState: pc?.iceConnectionState,
+          gatheringState: pc?.iceGatheringState, signalingState: pc?.signalingState,
+          negotiationFailed: slot?.negotiationFailed,
+        },
+        videoStatus: connected && incoming ? receivedVideoStatus({ ...incoming, active }, stats) : null,
+        sending: sharing && slot ? slot.sent : null,
+      };
+      diagnostics.push(diagnostic);
+      if (slot && incoming) shares.push({ ...incoming, member, stream: slot.peer.remote, active, diagnostic });
     }
     this.snapshot.shares = shares;
+    this.snapshot.diagnostics = diagnostics;
     this.notify(this.snapshot);
   }
 
@@ -106,7 +146,11 @@ export class Room {
         case 'welcome':
           this.iceServers = message.iceServers;
           this.version = -1;
-          this.update({ online: true, error: '', chat: message.chat ?? [], chatError: '', tunnelMinutes: message.tunnelMinutes });
+          this.update({
+            online: true, error: '', chat: message.chat ?? [], chatError: '', tunnelMinutes: message.tunnelMinutes,
+            relayOnly: new URLSearchParams(location.search).get('ice') === 'relay',
+            relayConfigured: this.iceServers.some(({ urls }) => [urls].flat().some((url) => /^turns?:/i.test(url))),
+          });
           this.updateMembers(message.members, message.version);
           if (this.capture) void this.admitShare(this.approvedOverflow).then(() => {
             if (this.socket === ws) this.refreshOutgoing();
@@ -124,7 +168,9 @@ export class Room {
           const slot = this.peers.get(message.from);
           if (slot?.connectionId !== message.fromConnectionId) return;
           void slot.peer.receive(message.signal).catch(() => {
-            if (this.peers.get(message.from) === slot) this.update({ error: '有画面协商失败，可尝试重连。' });
+            if (this.peers.get(message.from) !== slot) return;
+            slot.negotiationFailed = true;
+            this.update({ error: '有画面协商失败，可尝试重连。' });
           });
           break;
         }
@@ -141,7 +187,7 @@ export class Room {
       if (this.stopped || this.socket !== ws) return;
       this.finishAdmission(new SharingError('房间连接已断开，请重连后再共享。'));
       this.closePeers();
-      this.update({ online: false, members: [] });
+      this.update({ online: false, members: [], relayConfigured: false });
       if (code === 1008 || (code >= 4000 && code < 4100)) {
         if (this.capture) this.revokeCapture();
         if (!this.snapshot.error) this.update({ error: '房间会话已失效，请退出后使用邀请链接重新加入。' });
@@ -195,23 +241,35 @@ export class Room {
   private createPeer(member: Member): PeerSlot | undefined {
     const { id, connectionId } = member;
     if (!connectionId || !window.RTCPeerConnection) return;
-    const relayOnly = new URLSearchParams(location.search).get('ice') === 'relay';
     try {
       const peer = new Peer(
-        { iceServers: this.iceServers, iceTransportPolicy: relayOnly ? 'relay' : 'all' },
+        { iceServers: this.iceServers, iceTransportPolicy: this.snapshot.relayOnly ? 'relay' : 'all' },
         this.session.memberId < id,
         () => this.self()?.shareId ? this.capture : null,
         (signal) => this.send({ type: 'signal', to: id, toConnectionId: connectionId, signal }),
         () => {
           const slot = this.peers.get(id);
           if (slot?.connectionId !== connectionId) return;
+          if (slot.peer.state === 'connected') slot.negotiationFailed = false;
+          else {
+            slot.stats = null;
+            slot.diagnostics.reset();
+          }
           this.refreshIncoming();
           this.refreshOutgoing();
           this.update();
         },
-        () => this.update({ error: '有画面暂时无法连接。' }),
+        () => {
+          const slot = this.peers.get(id);
+          if (slot?.connectionId !== connectionId) return;
+          slot.negotiationFailed = true;
+          this.update({ error: '有画面暂时无法连接。' });
+        },
       );
-      const slot: PeerSlot = { peer, health: new MediaHealth(), connectionId, incoming: null, requested: null, sent: 'off', applying: false };
+      const slot: PeerSlot = {
+        peer, health: new MediaHealth(), diagnostics: new ConnectionStats(), stats: null,
+        connectionId, incoming: null, requested: null, sent: 'off', applying: false,
+      };
       this.peers.set(id, slot);
       return slot;
     } catch {
@@ -348,7 +406,9 @@ export class Room {
         if (slot.peer.state !== 'connected') return;
         try {
           const stats = await slot.peer.pc.getStats();
-          if (this.peers.get(id) === slot) return slot.health.sample(stats);
+          if (this.peers.get(id) !== slot || slot.peer.state !== 'connected') return;
+          slot.stats = slot.diagnostics.sample(stats);
+          return slot.health.sample(stats);
         } catch { /* A MID or connection can disappear during collection. */ }
       }));
       if (this.stopped || !this.snapshot.online) return;
@@ -421,9 +481,21 @@ export class Room {
     this.refreshOutgoing();
   }
 
+  reportPlayback(id: string, shareId: string, issue?: PlaybackIssue) {
+    const incoming = this.peers.get(id)?.incoming;
+    if (!incoming || incoming.shareId !== shareId || incoming.playbackIssue === issue) return;
+    incoming.playbackIssue = issue;
+    this.update();
+  }
+
   restartMedia(id: string) {
+    const slot = this.peers.get(id);
+    if (!slot) return;
+    slot.negotiationFailed = false;
+    slot.stats = null;
+    slot.diagnostics.reset();
+    slot.peer.restart();
     this.update({ error: '' });
-    this.peers.get(id)?.peer.restart();
   }
 
   private closePeers() {

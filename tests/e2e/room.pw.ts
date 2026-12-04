@@ -74,6 +74,11 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
   const right = await browser.newContext();
   await installTestCapture(left, '#0b7564');
   await installTestCapture(right, '#415eb1');
+  await right.addInitScript(() => {
+    Object.defineProperty(navigator.clipboard, 'writeText', {
+      value: () => Promise.reject(new DOMException('Clipboard blocked for this test', 'NotAllowedError')),
+    });
+  });
   const a = await left.newPage();
   const b = await right.newPage();
   try {
@@ -104,6 +109,24 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     await Promise.all([a, b].map((page) => page.getByRole('button', { name: '共享屏幕' }).click()));
     await Promise.all([a, b].map((page) => playing(page.getByTestId('remote-video'), 320)));
     if (relay) await Promise.all([a, b].map(expectRelayPair));
+
+    await b.getByRole('button', { name: '连接诊断', exact: true }).click();
+    const diagnostics = b.getByRole('dialog', { name: '连接诊断' });
+    const connection = diagnostics.getByRole('region', { name: '测试甲 的媒体连接' });
+    await expect(diagnostics.getByText(/房间信令已连接/)).toBeVisible();
+    await expect(connection.getByText(relay ? 'TURN 中继' : 'P2P 直连', { exact: true })).toBeVisible();
+    for (const label of ['上行速率', '下行速率']) {
+      const value = connection.locator('.diagnostic-metrics div').filter({ has: b.getByText(label, { exact: true }) }).locator('dd');
+      await expect(value).toHaveText(/[1-9][0-9.]* (?:[kM]bps|bps)/);
+    }
+    await expect(connection.getByText(/^\d+ ms$/)).toBeVisible();
+    await diagnostics.getByRole('button', { name: '复制诊断摘要' }).click();
+    const summary = await diagnostics.getByRole('textbox', { name: '诊断摘要' }).inputValue();
+    expect(summary).toContain('收帧 / 解码帧');
+    expect(summary).not.toMatch(/测试甲|#invite=|127\.0\.0\.1|v=0/);
+    await b.keyboard.press('Escape');
+    await expect(diagnostics).toHaveCount(0);
+
     const stage = b.getByRole('region', { name: '观看区' });
     const sidebar = b.getByRole('complementary', { name: '房间互动' });
     const chat = sidebar.getByRole('tab', { name: '聊天室' });
@@ -168,6 +191,17 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     await expect(remaining).toBeVisible();
     const before = await remaining.evaluate((video: HTMLVideoElement) => video.getVideoPlaybackQuality().totalVideoFrames);
     await expect.poll(() => remaining.evaluate((video: HTMLVideoElement) => video.getVideoPlaybackQuality().totalVideoFrames)).toBeGreaterThan(before);
+    await a.evaluate(() => {
+      const peer = (window as unknown as TestWindow).testPeerConnections.find((pc) => pc.connectionState === 'connected')!;
+      Object.defineProperties(peer, { connectionState: { value: 'failed' }, iceConnectionState: { value: 'failed' } });
+      peer.dispatchEvent(new Event('connectionstatechange'));
+    });
+    await expect(a.getByText('房间已连接')).toBeVisible();
+    await a.getByRole('button', { name: '诊断 测试乙 的画面' }).click();
+    const failedConnection = a.getByRole('dialog', { name: '连接诊断' }).getByRole('region', { name: '测试乙 的媒体连接' });
+    await expect(failedConnection.getByText('ICE 连接失败', { exact: true })).toBeVisible();
+    await expect(failedConnection.getByText(/^\d+ ms$/)).toHaveCount(0);
+    await a.keyboard.press('Escape');
     await b.getByRole('button', { name: '离开房间' }).click();
     await expect(a.getByText('等待对方加入').first()).toBeVisible();
   } finally {
