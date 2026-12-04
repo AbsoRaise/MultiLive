@@ -1,9 +1,7 @@
 import { spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { resolveCloudflared } from './cloudflared.ts';
 import { runPublicShare } from './public-share.ts';
-import { openQuickTunnel, verifyQuickTunnel } from './quick-tunnel.ts';
 
 function openBrowser(origin: string) {
   const [command, args] = process.platform === 'win32' ? ['rundll32.exe', ['url.dll,FileProtocolHandler', origin]]
@@ -23,20 +21,11 @@ async function main() {
   process.on('SIGINT', onStop);
   process.on('SIGTERM', onStop);
   try {
-    const executable = await resolveCloudflared({
-      signal: stop.signal,
-      onDownload: () => console.log('未找到 cloudflared，正在下载并校验 Cloudflare 官方版本（约 56 MB）…'),
-    });
-    if (stop.signal.aborted) return;
-    console.log('正在启动临时 HTTPS 隧道。页面和信令将开放到公网，屏幕仍需你在浏览器中授权分享。');
+    console.log('正在通过 localhost.run 启动临时 HTTPS 隧道。页面和信令将开放到公网，屏幕仍需你在浏览器中授权分享。');
     await runPublicShare({
       signal: stop.signal,
-      proxy: { open: (port, signal) => openQuickTunnel(port, signal, executable), verify: verifyQuickTunnel },
       staticRoot: fileURLToPath(webDist),
       stunUrls: process.env.STUN_URLS?.trim() || undefined,
-      onRetry(seconds) {
-        console.log(`Cloudflare 拒绝分配临时地址（HTTP 429）。等待 ${seconds} 秒后自动重试一次，可按 Ctrl+C 取消。`);
-      },
       ready(origin) {
         console.log(`\nMultiLive 临时公网入口：${origin}`);
         console.log('打开此地址创建房间，从「邀请成员」复制完整链接。保持此窗口运行，Ctrl+C 结束分享。');

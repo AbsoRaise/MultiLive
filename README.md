@@ -36,27 +36,47 @@ npm run dev
 
 ## 临时跨网分享（无需公网 IP）
 
-分享者需要联网。已安装项目依赖时，在项目目录直接运行：
+分享者需要联网，并在 PATH 中安装系统 OpenSSH 客户端（Windows 可在「可选功能」中启用 **OpenSSH 客户端**）。访客不需要安装工具或注册。首次使用若未信任 localhost.run 的主机密钥，先通过可信渠道核对 SSH 指纹，再运行下面的命令确认。此命令不创建公网转发；退出后再启动分享。若 SSH 警告主机密钥变化，请先核实，不要关闭校验。
+
+```powershell
+ssh -F none -T -o StrictHostKeyChecking=ask -o UpdateHostKeys=no -o ForwardAgent=no -o PubkeyAuthentication=no nokey@localhost.run
+```
+
+在项目目录运行：
 
 ```powershell
 npm run share
 ```
 
-在 Windows x64（使用 x64 Node.js）上，命令会优先使用 PATH 中的 `cloudflared`。找不到时会从 Cloudflare 的 GitHub Releases 下载固定版本（约 56 MB），校验 SHA-256 后缓存到 `%LOCALAPPDATA%\MultiLive\tools`。不需要管理员权限，不修改 PATH，之后优先复用通过校验的缓存。若 GitHub 下载受限，或使用其他平台，请先 [安装官方 cloudflared](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/downloads/) 并将它加入 PATH。
-
-命令会构建正式前端、启动本机房间服务和 Cloudflare Quick Tunnel，验证后输出 `https://…trycloudflare.com` 并尝试用浏览器打开。不想自动打开时用：
+命令会构建前端，在独占的回环端口启动房间服务，并使用 localhost.run 的免账号 SSH 反向隧道。公网 HTTPS 健康检查和 WSS 信令升级都通过后，才输出 `https://…lhr.life` 并尝试打开浏览器。不想自动打开时用：
 
 ```powershell
 npm run share -- --no-open
 ```
 
-如果申请临时地址时收到 `quick tunnel provisioning failed with status 429`，命令会等待 60 秒再申请一次。仍失败就退出，不会持续请求或打印不可用的公网链接。这发生在 Cloudflare 分配地址时，改本机端口或切换 QUIC/HTTP2 无法修复。可检查 [Cloudflare 状态](https://www.cloudflarestatus.com/) 后稍后重试；本机使用不受影响，运行 `npm run dev` 即可。
+`npm run share` 不再使用 Cloudflare 或下载 `cloudflared`，也不会自动切换服务。免费入口可能轮换或暂时不可用。若已有 HTTPS 但 WSS 验证失败，终端会说明失败阶段，不会打印入口。本机开发仍可运行 `npm run dev`。
 
-其他启动错误请查看退出码下方的诊断：DNS 或连接超时可先换一个网络重试；证书错误请检查系统时间、代理和证书，不要关闭 TLS 校验。若提示已有配置冲突，请查看 [Quick Tunnel 的限制](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/)；MultiLive 不会改动你的 Cloudflare 配置。
+### SSH 退出码 255
 
-**在这个 HTTPS 页面创建房间**，点击「共享屏幕」选择来源，再点「邀请成员」，把完整链接发给对方。访客直接用浏览器打开并输入昵称，不需要安装任何工具。保持分享者浏览器和终端运行；在终端按 `Ctrl+C` 关闭房间和隧道。重新运行会生成新地址，旧邀请不会迁移。
+`255` 是 SSH 的通用失败码，不单独指向 TCP 22 被封。先在报错设备的 PowerShell 检查 TCP 连接：
 
-Quick Tunnel 只提供公开网页和 WSS 信令，**不转发视频或音频**。该模式默认使用公共 STUN，也可通过 `STUN_URLS` 指定地址；不会使用现有环境中的 TURN 配置。两端必须能建立 WebRTC 直连，否则可能入房成功但看不到画面。用另一台设备的手机流量或其他网络验收；受限网络下如需更可靠的媒体连接，请用下文的固定部署和 TURN。临时入口面向公网，但加入已有房间仍需有效的完整邀请链接，请只发给信任的人。Cloudflare 临时隧道不保证可用性；如果本机已有 `cloudflared` 配置，参见 [Quick Tunnel 的限制](https://developers.cloudflare.com/cloudflare-one/networks/connectors/cloudflare-tunnel/do-more-with-tunnels/trycloudflare/)。
+```powershell
+Test-NetConnection localhost.run -Port 22
+```
+
+`TcpTestSucceeded` 为 `False` 时，优先检查域名解析与网络，可换手机热点对比；为 `True` 仅代表 TCP 通，不代表 SSH 认证和转发成功。若终端仍没有具体原因，可用下列无转发命令区分握手、主机密钥和认证阶段。它不会公开本机服务；连接后可按 Ctrl+C 退出。
+
+```powershell
+ssh -v -F none -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ForwardAgent=no -o PubkeyAuthentication=no -o ConnectTimeout=15 nokey@localhost.run
+```
+
+若看到 `Connection timed out during banner exchange`，说明 TCP 已接通，但在收到服务端 SSH 版本标识之前超时，还没到主机密钥校验和认证。用同一设备切到手机热点，先重跑无转发命令作对比；不要用 `-R 443` 试图更改 SSH 连接端口，它改的是远端转发端口。
+
+未信任主机密钥时按本节首次使用说明处理；如果提示密钥已变更，先通过可信渠道核实。对外转述报错时只贴错误摘要，勿贴包含本机路径、IP 或密钥信息的完整调试输出。
+
+**在这个 HTTPS 页面创建房间**，点击「共享屏幕」选择来源，再点「邀请成员」，把完整链接发给对方。访客直接用浏览器打开并输入昵称。保持分享者浏览器和终端运行；在终端按 `Ctrl+C` 关闭房间和隧道。重新运行后使用本次的新邀请，旧邀请不会迁移。
+
+SSH 隧道只提供公开网页和 WSS 信令，**不转发视频或音频**。临时分享默认用公共 STUN，也可以通过 `STUN_URLS` 指定服务；不读取 TURN 环境变量。成功入房但看不到画面时，仍需排查 WebRTC 直连；需要更可靠的媒体连接时可用下文的固定部署和 TURN。邀请链接只发给信任的人。
 
 ## 构建与验证
 

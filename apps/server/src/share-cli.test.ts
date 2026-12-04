@@ -1,0 +1,45 @@
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+
+const { share, launch } = vi.hoisted(() => ({ share: vi.fn(), launch: vi.fn() }));
+vi.mock('./public-share.ts', () => ({ runPublicShare: share }));
+vi.mock('node:child_process', () => ({ spawn: launch }));
+vi.mock('node:fs', () => ({ statSync: () => ({ isFile: () => true }) }));
+
+const originalArgs = process.argv;
+const originalExitCode = process.exitCode;
+const origin = 'https://example.lhr.life';
+
+beforeEach(() => {
+  vi.resetModules();
+  vi.clearAllMocks();
+  vi.spyOn(console, 'log').mockImplementation(() => undefined);
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  launch.mockReturnValue({ on: vi.fn(), unref: vi.fn() });
+  share.mockImplementation(async ({ ready }: { ready: (origin: string) => void }) => ready(origin));
+});
+
+afterEach(() => {
+  process.argv = originalArgs;
+  process.exitCode = originalExitCode;
+  vi.restoreAllMocks();
+});
+
+it.each([false, true])('uses the default tunnel with no provider option, no-open: %s', async (noOpen) => {
+  process.argv = ['node', 'share-cli.ts', ...(noOpen ? ['--no-open'] : [])];
+  await import('./share-cli.ts');
+  expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  expect(share.mock.calls[0][0]).not.toHaveProperty('proxy');
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`临时公网入口：${origin}`));
+  expect(launch).toHaveBeenCalledTimes(noOpen ? 0 : 1);
+});
+
+it('rejects the removed provider flag without starting a tunnel', async () => {
+  process.argv = ['node', 'share-cli.ts', '--provider', 'cloudflare'];
+  try {
+    await import('./share-cli.ts');
+    expect(process.exitCode).toBe(1);
+    expect(console.error).toHaveBeenCalledWith(expect.stringContaining('用法'));
+    expect(share).not.toHaveBeenCalled();
+    expect(launch).not.toHaveBeenCalled();
+  } finally { process.exitCode = originalExitCode; }
+});

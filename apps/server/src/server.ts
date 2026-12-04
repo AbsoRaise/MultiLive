@@ -124,7 +124,7 @@ function matchesToken(provided: string, expected: string): boolean {
   return token.length === secret.length && timingSafeEqual(token, secret);
 }
 
-export async function buildServer(config: ServerConfig, staticRoot?: string) {
+export async function buildServer(config: ServerConfig, staticRoot?: string, healthProof?: string) {
   const app = Fastify({ bodyLimit: 4096, requestTimeout: 15_000, logger: false });
   app.server.maxConnections = 512;
   app.server.headersTimeout = 10_000;
@@ -185,7 +185,10 @@ export async function buildServer(config: ServerConfig, staticRoot?: string) {
     },
   };
 
-  app.get('/api/health', async () => ({ ok: true }));
+  app.get('/api/health', async (_request, reply) => {
+    if (healthProof) reply.header('X-MultiLive-Health', healthProof).header('Cache-Control', 'no-store');
+    return { ok: true };
+  });
 
   app.post('/api/rooms', postOptions, async (request, reply) => {
     const parsed = createBody.safeParse(request.body);
