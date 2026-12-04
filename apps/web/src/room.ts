@@ -1,0 +1,442 @@
+import { CHAT_HISTORY_LIMIT, CHAT_TEXT_LIMIT } from '@multi-live/protocol';
+import type { ChatMessage, ClientMessage, Member, Quality, QualityReason, ServerMessage, Session } from '@multi-live/protocol';
+import { wantedQuality } from './watch-quality';
+import type { WatchQuality } from './watch-quality';
+import { Peer } from './peer';
+import { MediaHealth } from './media-health';
+import { allocateQuality, DEFAULT_BUDGET, PressureGate, qualityRank, SAMPLE_MS, summarizeHealth } from './quality-policy';
+import type { Flow } from './quality-policy';
+
+type Request = { shareId: string; requestId: number; quality: Quality };
+export type RemoteShare = {
+  member: Member;
+  shareId: string;
+  stream: MediaStream;
+  mediaState: RTCPeerConnectionState;
+  wanted: WatchQuality;
+  applied: Quality;
+  pending: boolean;
+  rejected: boolean;
+  restriction?: QualityReason;
+  senderReason?: QualityReason;
+};
+type Incoming = Omit<RemoteShare, 'member' | 'stream' | 'mediaState'>;
+type PeerSlot = {
+  peer: Peer;
+  health: MediaHealth;
+  connectionId: string;
+  incoming: Incoming | null;
+  requested: Request | null;
+  outgoing?: Request;
+  sent: Quality;
+  decisionKey?: string;
+  applying: boolean;
+};
+
+export type RoomSnapshot = { online: boolean; members: Member[]; shares: RemoteShare[]; chat: ChatMessage[]; chatError: string; pressure: boolean; error: string };
+export const emptyRoom: RoomSnapshot = { online: false, members: [], shares: [], chat: [], chatError: '', pressure: false, error: '' };
+
+export class SharingError extends Error {
+  constructor(message: string, readonly needsConfirmation = false) { super(message); }
+}
+
+export class Room {
+  private socket: WebSocket | null = null;
+  private peers = new Map<string, PeerSlot>();
+  private preferences = new Map<string, WatchQuality>();
+  private fullscreenShare: string | null = null;
+  private capture: MediaStream | null = null;
+  private captureRevision = 0;
+  private approvedOverflow = false;
+  private snapshot = { ...emptyRoom };
+  private iceServers: RTCIceServer[] = [];
+  private stopped = false;
+  private timer: number | undefined;
+  private sampler: number | undefined;
+  private sampling = false;
+  private inbound = new PressureGate();
+  private outbound = new PressureGate();
+  private lastInboundUpgrade = -Infinity;
+  private lastOutboundUpgrade = -Infinity;
+  private version = -1;
+  private nextRequest = 0;
+  private admission?: { resolve: () => void; reject: (error: Error) => void; timeout: number };
+
+  constructor(
+    private readonly session: Session,
+    private readonly notify: (state: RoomSnapshot) => void,
+    private readonly revokeCapture: () => void,
+  ) {}
+
+  private self() { return this.snapshot.members.find((member) => member.id === this.session.memberId); }
+  private hasPressure() { return this.inbound.level > 0 || this.outbound.level > 0; }
+
+  private update(update: Partial<RoomSnapshot> = {}) {
+    if (this.stopped) return;
+    this.snapshot = { ...this.snapshot, pressure: this.hasPressure(), ...update };
+    const shares: RemoteShare[] = [];
+    for (const member of this.snapshot.members) {
+      const slot = this.peers.get(member.id);
+      if (slot?.incoming && member.shareId === slot.incoming.shareId) {
+        shares.push({ ...slot.incoming, member, stream: slot.peer.remote, mediaState: slot.peer.state });
+      }
+    }
+    this.snapshot.shares = shares;
+    this.notify(this.snapshot);
+  }
+
+  private send(message: ClientMessage) {
+    if (this.socket?.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(JSON.stringify(message));
+    return true;
+  }
+
+  connect() {
+    if (this.stopped) return;
+    const url = new URL('/api/signal', window.location.href);
+    url.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(url);
+    this.socket = ws;
+    this.sampler ??= window.setInterval(() => { void this.sampleHealth(); }, SAMPLE_MS);
+    ws.onopen = () => this.send({ type: 'hello', roomId: this.session.roomId, sessionToken: this.session.sessionToken });
+    ws.onmessage = ({ data }) => {
+      if (this.stopped || this.socket !== ws) return;
+      const message = JSON.parse(data as string) as ServerMessage;
+      switch (message.type) {
+        case 'welcome':
+          this.iceServers = message.iceServers;
+          this.version = -1;
+          this.update({ online: true, error: '', chat: message.chat ?? [], chatError: '' });
+          this.updateMembers(message.members, message.version);
+          if (this.capture) void this.admitShare(this.approvedOverflow).then(() => {
+            if (this.socket === ws) this.refreshOutgoing();
+          }).catch((error: Error) => {
+            if (this.stopped || this.socket !== ws) return;
+            this.revokeCapture();
+            this.update({ error: error.message });
+          });
+          break;
+        case 'chat': this.update({ chat: [...this.snapshot.chat, message.message].slice(-CHAT_HISTORY_LIMIT), chatError: '' }); break;
+        case 'chat_error': this.update({ chatError: message.message }); break;
+        case 'members': this.updateMembers(message.members, message.version); break;
+        case 'signal': {
+          const slot = this.peers.get(message.from);
+          if (slot?.connectionId !== message.fromConnectionId) return;
+          void slot.peer.receive(message.signal).catch(() => {
+            if (this.peers.get(message.from) === slot) this.update({ error: '有画面协商失败，可尝试重连。' });
+          });
+          break;
+        }
+        case 'subscribe': this.receiveRequest(message); break;
+        case 'subscription': this.receiveQuality(message); break;
+        case 'error':
+          if (message.code === 'share_confirmation_required' && this.admission) {
+            this.finishAdmission(new SharingError('现在已有 4 路共享，请确认后再选择来源。', true));
+          } else this.update({ error: message.message });
+          break;
+      }
+    };
+    ws.onclose = ({ code }) => {
+      if (this.stopped || this.socket !== ws) return;
+      this.finishAdmission(new SharingError('房间连接已断开，请重连后再共享。'));
+      this.closePeers();
+      this.update({ online: false, members: [] });
+      if (code === 1008 || (code >= 4000 && code < 4100)) {
+        if (this.capture) this.revokeCapture();
+        if (!this.snapshot.error) this.update({ error: '房间会话已失效，请退出后使用邀请链接重新加入。' });
+        return;
+      }
+      this.timer = window.setTimeout(() => this.connect(), 900);
+    };
+  }
+
+  private updateMembers(members: Member[], version: number) {
+    if (version <= this.version) return;
+    this.version = version;
+    const previousShare = this.self()?.shareId;
+    this.snapshot = { ...this.snapshot, members };
+    const liveShares = new Set(members.map((member) => member.shareId));
+    for (const id of this.preferences.keys()) if (!liveShares.has(id)) this.preferences.delete(id);
+    if (this.fullscreenShare && !liveShares.has(this.fullscreenShare)) this.fullscreenShare = null;
+    const shareId = this.self()?.shareId;
+    const targets = new Map(members.filter((member) => member.id !== this.session.memberId && member.online && (shareId || member.shareId))
+      .map((member) => [member.id, member]));
+    for (const [id, slot] of this.peers) {
+      const member = targets.get(id);
+      if (!member || member.connectionId !== slot.connectionId) {
+        this.peers.delete(id);
+        slot.peer.close();
+      } else if (previousShare && !shareId) {
+        slot.outgoing = undefined;
+        slot.sent = 'off';
+        slot.decisionKey = undefined;
+        slot.peer.resetQuality();
+      }
+    }
+
+    for (const [id, member] of targets) {
+      const slot = this.peers.get(id) ?? this.createPeer(member);
+      if (!slot) continue;
+      if ((slot.incoming?.shareId ?? null) !== member.shareId) {
+        slot.incoming = member.shareId ? {
+          shareId: member.shareId, wanted: 'off', applied: 'off', pending: false, rejected: false,
+        } : null;
+        slot.requested = null;
+      }
+    }
+    this.reconcileQuality();
+    if (shareId && !previousShare) this.finishAdmission();
+    this.refreshIncoming();
+    this.refreshOutgoing();
+    this.update();
+  }
+
+  private createPeer(member: Member): PeerSlot | undefined {
+    const { id, connectionId } = member;
+    if (!connectionId || !window.RTCPeerConnection) return;
+    const relayOnly = new URLSearchParams(location.search).get('ice') === 'relay';
+    try {
+      const peer = new Peer(
+        { iceServers: this.iceServers, iceTransportPolicy: relayOnly ? 'relay' : 'all' },
+        this.session.memberId < id,
+        () => this.self()?.shareId ? this.capture : null,
+        (signal) => this.send({ type: 'signal', to: id, toConnectionId: connectionId, signal }),
+        () => {
+          const slot = this.peers.get(id);
+          if (slot?.connectionId !== connectionId) return;
+          this.refreshIncoming();
+          this.refreshOutgoing();
+          this.update();
+        },
+        () => this.update({ error: '有画面暂时无法连接。' }),
+      );
+      const slot: PeerSlot = { peer, health: new MediaHealth(), connectionId, incoming: null, requested: null, sent: 'off', applying: false };
+      this.peers.set(id, slot);
+      return slot;
+    } catch {
+      this.update({ error: '浏览器无法启动画面连接，请检查 WebRTC 配置。' });
+    }
+  }
+
+  private refreshIncoming(forceId?: string) {
+    const flows: Flow[] = [];
+    for (const member of this.snapshot.members) {
+      const slot = this.peers.get(member.id);
+      const incoming = slot?.incoming;
+      if (!incoming || !member.shareTier || slot?.peer.state !== 'connected') continue;
+      flows.push({ id: member.id, tier: member.shareTier, order: member.shareOrder ?? 0, wanted: incoming.wanted, current: incoming.applied });
+    }
+    const decisions = allocateQuality(flows, this.inbound.level, DEFAULT_BUDGET.inbound, { probe: this.inbound.probe });
+    for (const [id, decision] of decisions) {
+      const slot = this.peers.get(id)!;
+      const incoming = slot.incoming!;
+      incoming.restriction = decision.reason;
+      const last = slot.requested?.quality ?? 'off';
+      if (last === decision.quality && id !== forceId) continue;
+      const upgrade = qualityRank[decision.quality] > qualityRank[last];
+      if (upgrade && this.inbound.recovering && performance.now() - this.lastInboundUpgrade < SAMPLE_MS) continue;
+      const request = { shareId: incoming.shareId, requestId: ++this.nextRequest, quality: decision.quality };
+      if (this.send({ type: 'subscribe', to: id, toConnectionId: slot.connectionId, ...request })) {
+        slot.requested = request;
+        incoming.pending = true;
+        incoming.rejected = false;
+        if (upgrade) this.lastInboundUpgrade = performance.now();
+      }
+    }
+  }
+
+  private reconcileQuality() {
+    const members = this.snapshot.members;
+    const shareCount = members.filter(({ online, shareId, shareTier }) => {
+      const preference = shareId ? this.preferences.get(shareId) : undefined;
+      return online && shareId && (shareTier === 'standard' || preference === 'hd' || preference === 'preview');
+    }).length;
+    for (const member of members) {
+      const incoming = this.peers.get(member.id)?.incoming;
+      if (!incoming || !member.shareTier) continue;
+      incoming.wanted = wantedQuality(member.shareTier, shareCount, this.preferences.get(incoming.shareId), this.fullscreenShare === incoming.shareId);
+    }
+  }
+
+  setQuality(id: string, quality: WatchQuality) {
+    const incoming = this.peers.get(id)?.incoming;
+    if (!incoming) return;
+    const retrying = incoming.wanted === quality && incoming.rejected;
+    this.preferences.set(incoming.shareId, quality);
+    this.reconcileQuality();
+    this.refreshIncoming(retrying ? id : undefined);
+    this.update();
+  }
+
+  retryQuality(id: string) {
+    this.refreshIncoming(id);
+    this.update();
+  }
+
+  setFullscreenShare(shareId: string | null) {
+    if (this.fullscreenShare === shareId) return;
+    this.fullscreenShare = shareId;
+    this.reconcileQuality();
+    this.refreshIncoming();
+    this.update();
+  }
+
+  sendChat(text: string) {
+    text = text.trim();
+    return this.snapshot.online && text.length > 0 && text.length <= CHAT_TEXT_LIMIT && this.send({ type: 'chat', text });
+  }
+
+  private receiveRequest(message: Extract<ServerMessage, { type: 'subscribe' }>) {
+    const slot = this.peers.get(message.from);
+    if (this.self()?.shareId !== message.shareId || slot?.connectionId !== message.fromConnectionId) return;
+    if (slot.outgoing?.shareId === message.shareId && slot.outgoing.requestId >= message.requestId) return;
+    slot.outgoing = { shareId: message.shareId, requestId: message.requestId, quality: message.quality };
+    this.refreshOutgoing();
+  }
+
+  private refreshOutgoing() {
+    const local = this.self();
+    if (!this.capture || !local?.shareId || !local.shareTier || this.stopped) return;
+    const flows: Flow[] = [];
+    for (const [id, slot] of this.peers) {
+      const request = slot.outgoing;
+      if (!request || request.shareId !== local.shareId || slot.peer.state !== 'connected') continue;
+      flows.push({ id, tier: local.shareTier, order: request.requestId, wanted: request.quality, current: slot.sent });
+    }
+    const decisions = allocateQuality(flows, this.outbound.level, DEFAULT_BUDGET.outbound,
+      { probe: this.outbound.probe, pauseAllOverflow: true });
+    for (const [id, { quality, reason }] of decisions) {
+      const slot = this.peers.get(id)!;
+      const request = slot.outgoing!;
+      const decisionKey = `${request.requestId}:${quality}:${reason ?? ''}`;
+      if (slot.applying || slot.decisionKey === decisionKey) continue;
+      const upgrade = qualityRank[quality] > qualityRank[slot.sent];
+      if (upgrade && this.outbound.recovering && performance.now() - this.lastOutboundUpgrade < SAMPLE_MS) continue;
+      if (upgrade) this.lastOutboundUpgrade = performance.now();
+      slot.applying = true;
+      slot.decisionKey = decisionKey;
+      const apply = quality === slot.sent ? Promise.resolve(quality) : slot.peer.setQuality(quality).catch(() => null);
+      void apply.then((applied) => {
+        slot.applying = false;
+        if (this.peers.get(id) !== slot || this.self()?.shareId !== request.shareId) return;
+        if (applied !== null) slot.sent = applied;
+        if (slot.outgoing === request) {
+          this.send({ type: 'subscription', to: id, toConnectionId: slot.connectionId, shareId: request.shareId,
+            requestId: request.requestId, quality: applied, reason: applied === null ? 'unsupported' : reason });
+        }
+        if (slot.outgoing !== request) this.refreshOutgoing();
+      });
+    }
+  }
+
+  private receiveQuality(message: Extract<ServerMessage, { type: 'subscription' }>) {
+    const slot = this.peers.get(message.from);
+    if (slot?.connectionId !== message.fromConnectionId || slot.incoming?.shareId !== message.shareId || slot.requested?.requestId !== message.requestId) return;
+    slot.incoming.pending = false;
+    slot.incoming.rejected = message.quality === null;
+    slot.incoming.senderReason = message.reason;
+    if (message.quality !== null) slot.incoming.applied = message.quality;
+    this.update();
+  }
+
+  private async sampleHealth() {
+    if (this.sampling || this.stopped || !this.snapshot.online) return;
+    this.sampling = true;
+    try {
+      const samples = await Promise.all([...this.peers].map(async ([id, slot]) => {
+        if (slot.peer.state !== 'connected') return;
+        try {
+          const stats = await slot.peer.pc.getStats();
+          if (this.peers.get(id) === slot) return slot.health.sample(stats);
+        } catch { /* A MID or connection can disappear during collection. */ }
+      }));
+      if (this.stopped || !this.snapshot.online) return;
+      const active = samples.filter((sample) => sample !== undefined);
+      this.inbound.sample(summarizeHealth(active.map((sample) => ({ health: sample.inbound, bps: sample.inboundBps }))));
+      this.outbound.sample(summarizeHealth(active.map((sample) => ({ health: sample.outbound, bps: sample.outboundBps }))));
+      this.refreshIncoming();
+      this.refreshOutgoing();
+      this.update();
+    } finally { this.sampling = false; }
+  }
+
+  private startShare(confirmed: boolean) {
+    if (this.self()?.shareId) return Promise.resolve();
+    if (!this.snapshot.online) return Promise.reject(new SharingError('房间未连接，请重连后再共享。'));
+    return new Promise<void>((resolve, reject) => {
+      this.finishAdmission(new SharingError('共享请求已被替换。'));
+      this.admission = { resolve, reject, timeout: window.setTimeout(() => {
+        this.send({ type: 'sharing', sharing: false });
+        this.finishAdmission(new SharingError('房间没有确认共享，请重试。'));
+      }, 5000) };
+      if (!this.send({ type: 'sharing', sharing: true, confirmedOverflow: confirmed })) this.finishAdmission(new SharingError('房间未连接，请重连后再共享。'));
+    });
+  }
+
+  private async admitShare(confirmed: boolean) {
+    const limit = '当前连接或设备负载较高，暂不开始超额共享。';
+    if (!this.self()?.shareId && Math.max(this.inbound.level, this.outbound.level) >= 2) {
+      throw new SharingError('当前连接或设备负载较高，暂不开始新的共享。');
+    }
+    if (!this.self()?.shareId && confirmed && this.hasPressure() && this.snapshot.members.filter((member) => member.shareTier === 'standard').length >= 4) {
+      throw new SharingError(limit);
+    }
+    await this.startShare(confirmed);
+    if (this.self()?.shareTier === 'overflow' && this.hasPressure()) {
+      this.send({ type: 'sharing', sharing: false });
+      throw new SharingError(limit);
+    }
+  }
+
+  private finishAdmission(error?: Error) {
+    const pending = this.admission;
+    if (!pending) return;
+    this.admission = undefined;
+    window.clearTimeout(pending.timeout);
+    if (error) pending.reject(error);
+    else pending.resolve();
+  }
+
+  private syncPeers() { return Promise.allSettled(Array.from(this.peers.values(), (slot) => slot.peer.syncCapture())); }
+
+  async setCapture(stream: MediaStream | null, confirmedOverflow = false) {
+    if (this.stopped) throw new Error('room closed');
+    const previous = this.capture;
+    const revision = ++this.captureRevision;
+    if (stream && !this.self()?.shareId) await this.admitShare(confirmedOverflow);
+    else if (!stream) this.finishAdmission(new SharingError('共享已取消。'));
+    if (revision !== this.captureRevision || this.stopped) return;
+    if (stream && !previous) this.approvedOverflow = confirmedOverflow;
+    if (!stream) this.approvedOverflow = false;
+    this.capture = stream;
+    if (!stream) this.send({ type: 'sharing', sharing: false });
+    const results = await this.syncPeers();
+    if (stream && this.captureRevision === revision && !this.stopped && results.some(({ status }) => status === 'rejected')) {
+      this.capture = previous?.getVideoTracks().some((track) => track.readyState === 'live') ? previous : null;
+      await this.syncPeers();
+      if (!this.capture) this.send({ type: 'sharing', sharing: false });
+      throw new Error('failed to attach capture');
+    }
+    this.refreshOutgoing();
+  }
+
+  restartMedia(id: string) {
+    this.update({ error: '' });
+    this.peers.get(id)?.peer.restart();
+  }
+
+  private closePeers() {
+    for (const { peer } of this.peers.values()) peer.close();
+    this.peers.clear();
+  }
+
+  close(leave = false) {
+    if (leave) this.send({ type: 'leave' });
+    this.stopped = true;
+    this.finishAdmission(new SharingError('已离开房间。'));
+    window.clearTimeout(this.timer);
+    window.clearInterval(this.sampler);
+    this.socket?.close();
+    this.closePeers();
+  }
+}

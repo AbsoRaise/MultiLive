@@ -1,0 +1,95 @@
+import { useEffect, useRef, useState } from 'react';
+import { Avatar, Icon } from '../../components/ui';
+import type { RemoteShare, Room } from '../../room';
+
+export type ShareView = {
+  id: string;
+  member: { id: string; name: string };
+  label: string;
+  detail: string;
+  stream: MediaStream;
+  active: boolean;
+  remote?: RemoteShare;
+};
+
+function StreamVideo({ stream, active, muted, testId }: {
+  stream: MediaStream; active: boolean; muted: boolean; testId: string;
+}) {
+  const video = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const element = video.current;
+    if (!element) return;
+    element.srcObject = stream;
+    return () => { element.srcObject = null; };
+  }, [stream]);
+  useEffect(() => { if (active) void video.current?.play().catch(() => undefined); }, [stream, active, muted]);
+  return <video ref={video} className="screen-media" data-testid={testId} muted={muted} autoPlay playsInline hidden={!active} aria-hidden="true"/>;
+}
+
+export function remoteShareView(share: RemoteShare): ShareView {
+  const active = share.applied !== 'off' && share.stream.getVideoTracks().some((track) => !track.muted && track.readyState === 'live');
+  const limited = share.restriction === 'pressure' || share.restriction === 'budget' || share.senderReason === 'pressure' || share.senderReason === 'budget';
+  let detail = '动态缩略';
+  if (share.mediaState === 'failed' || share.mediaState === 'disconnected') detail = '画面连接中断';
+  else if (share.rejected) detail = '未能切换 · 保持当前画面';
+  else if (share.applied === 'off' && limited) detail = '已暂停 · 优先保护现有画面';
+  else if (!active) detail = '正在接收画面';
+  else if (limited && share.wanted === 'hd' && share.applied !== 'hd' && share.applied !== 'hd-low') detail = '暂缓高清 · 继续播放缩略图';
+  else if (share.pending && !limited && share.wanted === 'hd') detail = '正在升至高清';
+  else if (share.applied === 'hd') detail = '高清档';
+  else if (share.applied === 'hd-low') detail = '高清 · 降帧保护';
+  else if (share.applied === 'preview-low') detail = '省带宽缩略图';
+  return { id: share.shareId, member: share.member, label: share.member.name, detail, stream: share.stream, active, remote: share };
+}
+
+export function SharePlayer({ view, room, onNotice, fullscreenActive }: { view: ShareView; room: Room | null; onNotice: (message: string) => void; fullscreenActive: boolean }) {
+  const [listening, setListening] = useState(false);
+  const panel = useRef<HTMLElement>(null);
+  const { member, remote, active, stream } = view;
+  const pinned = remote?.wanted === 'hd';
+  const hd = active && (remote?.applied === 'hd' || remote?.applied === 'hd-low');
+  const hasAudio = Boolean(remote && active && stream.getAudioTracks().some((track) => !track.muted && track.readyState === 'live'));
+  const broken = remote?.mediaState === 'failed' || remote?.mediaState === 'disconnected';
+
+  async function fullscreen() {
+    try {
+      if (document.fullscreenElement === panel.current) await document.exitFullscreen();
+      else if (panel.current?.requestFullscreen) await panel.current.requestFullscreen();
+      else onNotice('当前浏览器不支持全屏。');
+    } catch { onNotice('当前无法打开全屏。'); }
+  }
+
+  return <section className={`player${pinned ? ' player-pinned' : ''}`} aria-label={view.label} data-share-id={view.id} ref={panel}>
+    <div className="player-media">
+      <StreamVideo stream={stream} active={active} muted={!listening || !hasAudio} testId={remote ? 'remote-video' : 'local-video'}/>
+      {active ? <span className="live-badge"><i/>{remote ? '正在共享' : '本地预览'}</span>
+        : <div className="player-placeholder"><Icon name="monitor" size={25}/></div>}
+      {hd && <span className="hd-mark">HD</span>}
+    </div>
+    <div className="player-bar">
+      <Avatar member={member}/>
+      <div className="player-caption"><strong title={view.label}>{view.label}</strong><span>{view.detail}</span></div>
+      <div className="player-actions">
+        {remote && <button type="button" className={`quality-button${pinned ? ' quality-on' : ''}`} aria-label={`画质 ${member.name}：${pinned ? '高清' : '流畅'}`} title={fullscreenActive ? '全屏时优先请求高清' : pinned ? '切换到流畅' : '切换到高清'} disabled={fullscreenActive} onClick={() => room?.setQuality(member.id, pinned ? 'preview' : 'hd')}>{pinned ? '高清' : '流畅'}</button>}
+        {hasAudio && <button type="button" className="icon-button player-icon" aria-label={listening ? '静音' : '播放声音'} title={listening ? '静音' : '播放声音'} onClick={() => setListening(!listening)}><Icon name={listening ? 'volume' : 'muted'} size={17}/></button>}
+        {(active || fullscreenActive) && <button type="button" className="icon-button player-icon" aria-label={fullscreenActive ? '退出全屏' : '全屏'} title={fullscreenActive ? '退出全屏' : '全屏'} onClick={() => void fullscreen()}><Icon name="fullscreen" size={16}/></button>}
+        {remote?.member.shareTier === 'overflow' && <button type="button" className="icon-button player-icon" aria-label="停止观看" title="停止观看超额画面" onClick={() => room?.setQuality(member.id, 'off')}><Icon name="close" size={16}/></button>}
+        {broken && <button type="button" className="icon-button player-icon" aria-label="重连画面" title="重连画面" onClick={() => room?.restartMedia(member.id)}><Icon name="refresh" size={16}/></button>}
+        {remote?.rejected && <button type="button" className="quality-button" onClick={() => room?.retryQuality(member.id)}>重试档位</button>}
+      </div>
+    </div>
+  </section>;
+}
+
+export function ShareThumbnail({ view, selected, onSelect }: { view: ShareView; selected: boolean; onSelect: () => void }) {
+  const pinned = view.remote?.wanted === 'hd';
+  return <button type="button" className={`thumbnail${selected ? ' thumbnail-current' : ''}`} aria-pressed={selected} aria-label={`查看 ${view.label}`} onClick={onSelect}>
+    <span className="thumb-art">
+      <StreamVideo stream={view.stream} active={view.active} muted testId={view.remote ? 'remote-thumbnail' : 'local-thumbnail'}/>
+      {!view.active && <span className="player-placeholder"><Icon name="monitor" size={19}/></span>}
+      {(pinned || selected) && <span className="thumb-badge">{pinned ? '高清' : '主画面'}</span>}
+    </span>
+    <span className="thumb-title">{view.active && <i/>}<span title={view.label}>{view.label}</span></span>
+    <span className="thumb-source"><Icon name="monitor"/>{view.detail}</span>
+  </button>;
+}
