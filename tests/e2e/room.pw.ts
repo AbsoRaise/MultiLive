@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { rm, writeFile } from 'node:fs/promises';
-import type { BrowserContext, Locator, Page } from '@playwright/test';
+import type { BrowserContext, Locator, Page, WebSocketRoute } from '@playwright/test';
 
 const relay = process.env.PLAYWRIGHT_RELAY === '1';
 type TestWindow = Window & {
@@ -147,6 +147,61 @@ test('plays only the focused share and releases the microphone when sharing stop
     await guest.getByRole('button', { name: '停止共享' }).click();
     await expect.poll(() => guest.evaluate(() => (window as unknown as TestWindow).testMicrophone?.readyState)).toBe('ended');
   } finally { await Promise.all(contexts.map((ctx) => ctx.close())); }
+});
+
+test('shows Pinggy expiry without interrupting playback or controls', async ({ page, context, browser }) => {
+  test.skip(relay, 'The expiry notice does not depend on the ICE path.');
+  await installTestCapture(context, '#206a65');
+  let guestSignal!: WebSocketRoute;
+  const guestContext = await browser.newContext({ viewport: { width: 375, height: 812 } });
+  try {
+    await guestContext.routeWebSocket('**/api/signal', (socket) => {
+      guestSignal = socket;
+      socket.connectToServer();
+    });
+    const guest = await guestContext.newPage();
+    await page.goto('/');
+    await page.getByLabel('昵称').fill('到期测试房主');
+    await page.getByRole('button', { name: '创建房间' }).click();
+    await page.getByRole('button', { name: /房间号 .*打开邀请/ }).click();
+    const invite = await page.getByRole('textbox', { name: '邀请链接' }).inputValue();
+    await page.keyboard.press('Escape');
+    await guest.goto(invite);
+    await guest.getByLabel('昵称').fill('到期测试观众');
+    await guest.getByRole('button', { name: '加入房间' }).click();
+    await page.getByRole('button', { name: '共享屏幕' }).click();
+    const player = guest.getByRole('region', { name: '到期测试房主' });
+    const video = player.getByTestId('remote-video');
+    await playing(video, 640);
+
+    const roomNotice = guest.locator('main > .tunnel-expiry-status > .tunnel-expiry-notice');
+    await expect(roomNotice).toHaveCount(0);
+    const chat = guest.getByRole('textbox', { name: '聊天消息' });
+    await chat.focus();
+    guestSignal.send(JSON.stringify({ type: 'tunnel_expiring', minutes: 10 }));
+    await expect(roomNotice).toContainText('10 分钟');
+    await expect(roomNotice).not.toHaveClass(/urgent/);
+    await expect(chat).toBeFocused();
+    expect(await guest.evaluate(() => document.documentElement.scrollWidth)).toBe(375);
+    expect((await roomNotice.boundingBox())!.y + (await roomNotice.boundingBox())!.height)
+      .toBeLessThanOrEqual((await video.boundingBox())!.y);
+    await expect(guest.getByRole('dialog')).toHaveCount(0);
+
+    await player.getByRole('button', { name: '全屏', exact: true }).click();
+    const fullscreenNotice = player.locator('.tunnel-expiry-notice');
+    for (const minutes of [5, 4, 3, 2, 1]) {
+      guestSignal.send(JSON.stringify({ type: 'tunnel_expiring', minutes }));
+      await expect(fullscreenNotice).toContainText(`${minutes} 分钟`);
+      await expect(fullscreenNotice).toHaveClass(/urgent/);
+    }
+    expect((await fullscreenNotice.boundingBox())!.y)
+      .toBeGreaterThanOrEqual((await video.boundingBox())!.y + (await video.boundingBox())!.height - 1);
+    await playing(video, 640);
+    await player.getByRole('button', { name: '退出全屏', exact: true }).click();
+    await expect(roomNotice).toContainText('1 分钟');
+    await expect(fullscreenNotice).toHaveCount(0);
+    await expect(guest.getByRole('button', { name: '离开房间' })).toBeEnabled();
+  } finally { await guestContext.close(); }
 });
 
 test('shows the original lobby loading GIF and a still frame for reduced motion', async ({ page }) => {

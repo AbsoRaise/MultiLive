@@ -5,6 +5,7 @@ import { ConnectionDiagnostics } from '../features/room/ConnectionDiagnostics';
 import { InviteDialog } from '../features/room/InviteDialog';
 import { ShareStage } from '../features/room/ShareStage';
 import { RoomSidebar } from '../features/room/RoomSidebar';
+import { TunnelExpiryNotice } from '../features/room/TunnelExpiryNotice';
 import type { SidebarTab } from '../features/room/RoomSidebar';
 import { inviteLink } from '../features/room/session';
 import { MAX_MEMBERS, STANDARD_SHARES, useRoom } from '../features/room/use-room';
@@ -36,6 +37,7 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
   const overflowCount = members.filter((member) => member.shareTier === 'overflow').length;
   const link = inviteLink(session);
   const code = session.roomId.slice(0, 8).toUpperCase();
+  const tunnelMinutes = state.online ? state.tunnelMinutes : undefined;
 
   async function copyInvite() {
     if (!link) return;
@@ -72,8 +74,8 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
           <strong>在线 {members.length}/{MAX_MEMBERS}</strong>
         </button>
       </div>
+      <TunnelExpiryNotice minutes={tunnelMinutes}/>
       <div className="room-notices" role="status">
-        {state.online && state.tunnelMinutes !== undefined && <p>公网分享预计还有约 {state.tunnelMinutes} 分钟到期，届时本次房间会关闭。</p>}
         {state.pressure && <p>连接或设备负载偏高，正在优先保护已有画面。</p>}
         {!captureSupported && <p>当前环境支持观看。发起共享请使用支持屏幕采集的浏览器，并通过 HTTPS 或本机地址打开。</p>}
         {state.error && <p>{state.error}</p>}
@@ -82,7 +84,7 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
       <div className="workspace">
         <ShareStage room={connection} shares={state.shares} self={self} local={local} shareCount={shareCount}
           overflowCount={overflowCount} alone={members.length < 2} onNotice={setNotice}
-          onDiagnostics={(memberId) => setDiagnostics({ memberId })} playbackVolume={playbackVolume}/>
+          onDiagnostics={(memberId) => setDiagnostics({ memberId })} playbackVolume={playbackVolume} tunnelMinutes={tunnelMinutes}/>
         <RoomSidebar panelRef={sidebar} tab={tab} onTab={setTab} members={members} selfId={session.memberId}
           chat={state.chat} chatError={state.chatError} online={state.online} onSend={(text) => connection?.sendChat(text) ?? false}/>
       </div>

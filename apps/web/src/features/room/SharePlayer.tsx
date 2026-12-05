@@ -5,6 +5,7 @@ import { LoadingMascot } from '../../components/LoadingMascot';
 import { mediaConnectionStatus, shouldShowVideoLoader } from '../../connection-diagnostics';
 import type { PlaybackEvent } from '../../connection-diagnostics';
 import type { RemoteShare, Room } from '../../room';
+import { TunnelExpiryNotice } from './TunnelExpiryNotice';
 
 export type ShareView = {
   id: string;
@@ -63,9 +64,10 @@ export function remoteShareView(share: RemoteShare): ShareView {
   return { id: share.shareId, member: share.member, label: share.member.name, detail, stream: share.stream, active, remote: share };
 }
 
-export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenActive, onEnableAudio }: {
+export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenActive, onEnableAudio, tunnelMinutes }: {
   view: ShareView; room: Room | null; onNotice: (message: string) => void;
   onDiagnostics: (memberId: string) => void; fullscreenActive: boolean; onEnableAudio?: () => void;
+  tunnelMinutes?: number;
 }) {
   const [aspectRatio, setAspectRatio] = useState<number>();
   const panel = useRef<HTMLElement>(null);
@@ -98,6 +100,7 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
           : <div className="player-placeholder"><Icon name="monitor" size={25}/></div>}
       {hd && <span className="hd-mark">HD</span>}
     </div>
+    {fullscreenActive && <TunnelExpiryNotice minutes={tunnelMinutes}/>}
     <div className="player-bar">
       <Avatar member={member}/>
       <div className="player-caption"><strong title={view.label}>{view.label}</strong><span>{view.detail}</span></div>

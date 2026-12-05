@@ -201,6 +201,18 @@ button.room-id:hover { background: #edf3ff; border-color: #b9cdf7; }
 
 .entry-card input::placeholder { color: #697b96; }
 .entry-card .entry-notice { margin: 11px 0 0; color: var(--danger); }
+.tunnel-expiry-status:empty { position: absolute; }
+.tunnel-expiry-notice {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 3px 9px;
+  padding: 7px 11px; margin-bottom: 10px; border: 1px solid #eac66c; border-inline-start: 4px solid #b36b07;
+  border-radius: 8px; background: #fff5d8; color: #693e08; font-size: 12px; line-height: 1.5;
+}
+.tunnel-expiry-notice.urgent { background: #ffebec; border-color: #efb5ba; border-inline-start-color: #b22f41; color: #842332; }
+.tunnel-expiry-notice svg { flex: none; }
+.tunnel-expiry-title { font-weight: 650; }
+.tunnel-expiry-title strong { font-weight: 800; font-variant-numeric: tabular-nums; }
+.player:fullscreen > .tunnel-expiry-status { flex: none; }
+.player:fullscreen .tunnel-expiry-notice { margin: 0; border-radius: 0; }
 .room-notices:empty { display: none; }
 .room-notices { display: grid; gap: 6px; margin-bottom: 12px; }
 .room-notices p { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0; padding: 8px 11px; color: #354f76; background: #eaf1ff; border: 1px solid #d8e4fa; border-radius: 8px; font-size: 13px; line-height: 1.5; }
