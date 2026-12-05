@@ -7,14 +7,28 @@ import { ShareStage } from '../features/room/ShareStage';
 import { RoomSidebar } from '../features/room/RoomSidebar';
 import type { SidebarTab } from '../features/room/RoomSidebar';
 import { inviteLink } from '../features/room/session';
-import { captureLabel, MAX_MEMBERS, STANDARD_SHARES, useRoom } from '../features/room/use-room';
+import { MAX_MEMBERS, STANDARD_SHARES, useRoom } from '../features/room/use-room';
+
+function VolumeControl({ label, volume, onChange, disabled }: {
+  label: string; volume: number; onChange: (value: number) => void; disabled?: boolean;
+}) {
+  return <label className="dock-volume">
+    <span>{label}</span>
+    <input type="range" aria-label={label} min={0} max={100} value={volume} disabled={disabled}
+      onChange={(event) => onChange(event.currentTarget.valueAsNumber)}/>
+    <span aria-hidden="true">{volume}%</span>
+  </label>;
+}
 
 export function RoomPage({ session, onLeave }: { session: Session; onLeave: () => void }) {
   const {
-    connection, state, local, members, shareCount, captureSupported, busy, notice, setNotice, audio, setAudio,
+    connection, state, local, members, shareCount, captureSupported, busy, notice, setNotice,
+    microphoneOn, microphoneBusy, microphoneVolume, microphoneSupported, changeMicrophoneVolume, toggleMicrophone,
     confirmOverflow, cancelOverflow, startCapture, stopCapture, leave,
   } = useRoom(session);
-  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteOpen, setInviteOpen] = useState<'link' | 'qr' | null>(null);
+  const [inviteCopied, setInviteCopied] = useState(false);
+  const [playbackVolume, setPlaybackVolume] = useState(100);
   const [diagnostics, setDiagnostics] = useState<{ memberId?: string } | null>(null);
   const [tab, setTab] = useState<SidebarTab>('chat');
   const sidebar = useRef<HTMLElement>(null);
@@ -22,6 +36,16 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
   const overflowCount = members.filter((member) => member.shareTier === 'overflow').length;
   const link = inviteLink(session);
   const code = session.roomId.slice(0, 8).toUpperCase();
+
+  async function copyInvite() {
+    if (!link) return;
+    try {
+      await navigator.clipboard.writeText(link);
+      setInviteCopied(true);
+    } catch {
+      setInviteOpen('link');
+    }
+  }
 
   return <div className="app-page">
     <header className="app-header">
@@ -35,7 +59,7 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
     <main className="room-shell">
       <div className="room-heading">
         <div>
-          {link ? <button type="button" className="room-id" aria-label={`房间号 ${code}，打开邀请`} aria-haspopup="dialog" onClick={() => setInviteOpen(true)}><Icon name="window" size={15}/>房间号<i/>{code}</button>
+          {link ? <button type="button" className="room-id" aria-label={`房间号 ${code}，打开邀请`} aria-haspopup="dialog" onClick={() => setInviteOpen('link')}><Icon name="window" size={15}/>房间号<i/>{code}</button>
             : <span className="room-id"><Icon name="window" size={15}/>房间号<i/>{code}</span>}
           <h1>共享房间</h1>
         </div>
@@ -57,28 +81,48 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
       </div>
       <div className="workspace">
         <ShareStage room={connection} shares={state.shares} self={self} local={local} shareCount={shareCount}
-          overflowCount={overflowCount} alone={members.length < 2} onNotice={setNotice} onDiagnostics={(memberId) => setDiagnostics({ memberId })}/>
+          overflowCount={overflowCount} alone={members.length < 2} onNotice={setNotice}
+          onDiagnostics={(memberId) => setDiagnostics({ memberId })} playbackVolume={playbackVolume}/>
         <RoomSidebar panelRef={sidebar} tab={tab} onTab={setTab} members={members} selfId={session.memberId}
           chat={state.chat} chatError={state.chatError} online={state.online} onSend={(text) => connection?.sendChat(text) ?? false}/>
       </div>
     </main>
 
     <footer className="control-dock">
-      <div className="dock-self"><Avatar member={self}/><div><strong>{self.name}</strong><span>{local ? captureLabel(local) : '你在房间中'}</span></div></div>
-      <div className="dock-center">
-        <div className="dock-actions">
-          <button type="button" className="button primary" onClick={() => void startCapture()} disabled={busy || !state.online || !captureSupported}><Icon name={local ? 'swap' : 'share'}/>{busy ? '正在选择…' : local ? '切换来源' : '共享屏幕'}</button>
-          {local && <button type="button" className="button danger" disabled={busy} onClick={() => void stopCapture()}><Icon name="stop"/>停止共享</button>}
-          {link && <button type="button" className="button dock-invite" aria-haspopup="dialog" onClick={() => setInviteOpen(true)}><Icon name="userPlus" size={17}/>邀请成员</button>}
+      <div className="dock-row" role="group" aria-label="房间操作">
+        <span className="dock-room">房间号 <strong>{code}</strong></span>
+        <div className="dock-group">
+          <button type="button" className="button primary" onClick={() => void startCapture()}
+            disabled={busy || microphoneBusy || !state.online || !captureSupported}>
+            <Icon name={local ? 'swap' : 'share'} size={17}/>{busy ? '正在选择…' : local ? '切换来源' : '共享屏幕'}
+          </button>
+          {local && <button type="button" className="button danger" disabled={busy} onClick={() => void stopCapture()}><Icon name="stop" size={16}/>停止共享</button>}
         </div>
-        <label className="audio-check"><input type="checkbox" checked={audio} disabled={busy || !captureSupported} onChange={(event) => setAudio(event.target.checked)}/>下次共享时请求音频</label>
+        <div className="dock-group dock-end">
+          <button type="button" className="button dock-accent" aria-haspopup="dialog" onClick={() => setDiagnostics({})}><Icon name="route" size={17}/>连接详情</button>
+          <button type="button" className="button leave-button" onClick={() => { leave(); onLeave(); }}><Icon name="leave" size={17}/><span>离开房间</span></button>
+        </div>
       </div>
-      <div className="dock-right">
-        <button type="button" className="button leave-button" onClick={() => { leave(); onLeave(); }}><Icon name="leave" size={17}/><span>离开房间</span></button>
+      <div className="dock-row" role="group" aria-label="邀请与声音">
+        {link && <div className="dock-group dock-links">
+          <button type="button" className="button" aria-label="复制邀请" onClick={() => void copyInvite()}>
+            <Icon name={inviteCopied ? 'check' : 'link'} size={16}/><span role="status">{inviteCopied ? '链接已复制' : '复制邀请'}</span>
+          </button>
+          <button type="button" className="button" aria-haspopup="dialog" onClick={() => setInviteOpen('qr')}><Icon name="qr" size={16}/>二维码</button>
+        </div>}
+        <div className="dock-group dock-audio">
+          <button type="button" className={`button${microphoneOn ? ' dock-accent' : ''}`} aria-pressed={microphoneOn}
+            aria-label="麦克风" title={!local ? '开始共享后可开启麦克风' : microphoneOn ? '关闭麦克风' : '开启麦克风'}
+            disabled={!local || busy || microphoneBusy || !microphoneSupported || (!state.online && !microphoneOn)} onClick={() => void toggleMicrophone()}>
+            <Icon name="mic" size={16}/>{microphoneBusy ? '正在切换…' : microphoneOn ? '麦克风开' : '麦克风关'}
+          </button>
+          <VolumeControl label="麦克风音量" volume={microphoneVolume} onChange={changeMicrophoneVolume} disabled={!microphoneOn}/>
+          <VolumeControl label="播放音量" volume={playbackVolume} onChange={setPlaybackVolume}/>
+        </div>
       </div>
     </footer>
 
-    {inviteOpen && link && <InviteDialog link={link} onClose={() => setInviteOpen(false)}/>}
+    {inviteOpen && link && <InviteDialog link={link} initialQr={inviteOpen === 'qr'} onClose={() => setInviteOpen(null)}/>}
     {diagnostics && <ConnectionDiagnostics state={state} focusMember={diagnostics.memberId} onClose={() => setDiagnostics(null)}/>}
     {confirmOverflow && <Modal title={`当前已有 ${STANDARD_SHARES} 路标准共享`} icon="alert" onClose={cancelOverflow}>
       <p>继续后不保证共享质量。其他成员可按需观看。连接或设备负载偏高时，优先保护已在播放的画面。</p>

@@ -3,9 +3,11 @@ import type { ChatMessage, ClientMessage, Member, Quality, ServerMessage, Sessio
 import { wantedQuality } from './watch-quality';
 import type { WatchQuality } from './watch-quality';
 import { Peer } from './peer';
-import { ConnectionStats, receivedVideoStatus } from './connection-diagnostics';
-import type { ConnectionSample, ConnectionState, PlaybackIssue, VideoState } from './connection-diagnostics';
+import { ConnectionStats, playbackLabels, receivedVideoStatus } from './connection-diagnostics';
+import type { ConnectionSample, ConnectionState, PlaybackEvent, VideoState } from './connection-diagnostics';
 import { MediaHealth } from './media-health';
+import { readMediaEvidence, signalErrorName } from './media-trace';
+import type { MediaTraceSnapshot } from './media-trace';
 import { allocateQuality, DEFAULT_BUDGET, PressureGate, qualityRank, SAMPLE_MS, summarizeHealth } from './quality-policy';
 import type { Flow } from './quality-policy';
 
@@ -17,6 +19,10 @@ export type PeerDiagnostic = {
   stats: ConnectionSample | null;
   videoStatus: string | null;
   sending: Quality | null;
+  receiving: { wanted: WatchQuality; applied: Quality; pending: boolean; rejected: boolean } | null;
+  senderTrack: MediaStreamTrackState | 'missing' | null;
+  receiverTrack: MediaStreamTrackState | 'muted' | 'missing' | null;
+  trace: MediaTraceSnapshot | null;
 };
 export type RemoteShare = Incoming & {
   member: Member;
@@ -105,8 +111,9 @@ export class Room {
       const connected = pc?.connectionState === 'connected';
       const stats = connected ? slot?.stats ?? null : null;
       const incoming = member.shareId === slot?.incoming?.shareId ? slot?.incoming : null;
-      const active = Boolean(incoming && incoming.applied !== 'off' && slot?.peer.remote.getVideoTracks()
-        .some((track) => !track.muted && track.readyState === 'live'));
+      const receiver = slot?.peer.remote.getVideoTracks()[0];
+      const sender = pc?.getSenders().find(({ track }) => track?.kind === 'video')?.track;
+      const active = Boolean(incoming && incoming.applied !== 'off' && receiver?.readyState === 'live' && !receiver.muted);
       const diagnostic: PeerDiagnostic = {
         member, stats,
         connection: {
@@ -116,6 +123,10 @@ export class Room {
         },
         videoStatus: connected && incoming ? receivedVideoStatus({ ...incoming, active }, stats) : null,
         sending: sharing && slot ? slot.sent : null,
+        receiving: incoming ? { wanted: incoming.wanted, applied: incoming.applied, pending: incoming.pending, rejected: incoming.rejected } : null,
+        senderTrack: sharing && slot ? sender?.readyState ?? 'missing' : null,
+        receiverTrack: incoming ? receiver?.readyState === 'live' && receiver.muted ? 'muted' : receiver?.readyState ?? 'missing' : null,
+        trace: slot?.peer.trace.snapshot() ?? null,
       };
       diagnostics.push(diagnostic);
       if (slot && incoming) shares.push({ ...incoming, member, stream: slot.peer.remote, active, diagnostic });
@@ -167,8 +178,9 @@ export class Room {
         case 'signal': {
           const slot = this.peers.get(message.from);
           if (slot?.connectionId !== message.fromConnectionId) return;
-          void slot.peer.receive(message.signal).catch(() => {
+          void slot.peer.receive(message.signal).catch((error: unknown) => {
             if (this.peers.get(message.from) !== slot) return;
+            slot.peer.trace.record(`处理远端媒体信令失败 · ${signalErrorName(error)}`);
             slot.negotiationFailed = true;
             this.update({ error: '有画面协商失败，可尝试重连。' });
           });
@@ -296,6 +308,7 @@ export class Room {
       if (upgrade && this.inbound.recovering && performance.now() - this.lastInboundUpgrade < SAMPLE_MS) continue;
       const request = { shareId: incoming.shareId, requestId: ++this.nextRequest, quality: decision.quality };
       if (this.send({ type: 'subscribe', to: id, toConnectionId: slot.connectionId, ...request })) {
+        slot.peer.trace.record(`已发出画质申请 · ${decision.quality}`);
         slot.requested = request;
         incoming.pending = true;
         incoming.rejected = false;
@@ -350,6 +363,7 @@ export class Room {
     if (this.self()?.shareId !== message.shareId || slot?.connectionId !== message.fromConnectionId) return;
     if (slot.outgoing?.shareId === message.shareId && slot.outgoing.requestId >= message.requestId) return;
     slot.outgoing = { shareId: message.shareId, requestId: message.requestId, quality: message.quality };
+    slot.peer.trace.record(`已收到画质申请 · ${message.quality}`);
     this.refreshOutgoing();
   }
 
@@ -380,8 +394,9 @@ export class Room {
         if (this.peers.get(id) !== slot || this.self()?.shareId !== request.shareId) return;
         if (applied !== null) slot.sent = applied;
         if (slot.outgoing === request) {
-          this.send({ type: 'subscription', to: id, toConnectionId: slot.connectionId, shareId: request.shareId,
+          const sent = this.send({ type: 'subscription', to: id, toConnectionId: slot.connectionId, shareId: request.shareId,
             requestId: request.requestId, quality: applied, reason: applied === null ? 'unsupported' : reason });
+          slot.peer.trace.record(sent ? `已回复画质申请 · ${applied ?? '应用失败'}` : '画质回复未发出 · 信令未连接');
         }
         if (slot.outgoing !== request) this.refreshOutgoing();
       });
@@ -391,6 +406,7 @@ export class Room {
   private receiveQuality(message: Extract<ServerMessage, { type: 'subscription' }>) {
     const slot = this.peers.get(message.from);
     if (slot?.connectionId !== message.fromConnectionId || slot.incoming?.shareId !== message.shareId || slot.requested?.requestId !== message.requestId) return;
+    slot.peer.trace.record(`已收到共享端回复 · ${message.quality ?? '应用失败'}`);
     slot.incoming.pending = false;
     slot.incoming.rejected = message.quality === null;
     slot.incoming.senderReason = message.reason;
@@ -403,10 +419,13 @@ export class Room {
     this.sampling = true;
     try {
       const samples = await Promise.all([...this.peers].map(async ([id, slot]) => {
-        if (slot.peer.state !== 'connected') return;
+        const { peer } = slot;
+        const generation = peer.trace.generation;
         try {
-          const stats = await slot.peer.pc.getStats();
-          if (this.peers.get(id) !== slot || slot.peer.state !== 'connected') return;
+          const stats = await peer.pc.getStats();
+          if (this.peers.get(id) !== slot || peer.trace.generation !== generation) return;
+          peer.trace.sample(readMediaEvidence(stats));
+          if (peer.state !== 'connected') return;
           slot.stats = slot.diagnostics.sample(stats);
           return slot.health.sample(stats);
         } catch { /* A MID or connection can disappear during collection. */ }
@@ -481,9 +500,32 @@ export class Room {
     this.refreshOutgoing();
   }
 
-  reportPlayback(id: string, shareId: string, issue?: PlaybackIssue) {
-    const incoming = this.peers.get(id)?.incoming;
-    if (!incoming || incoming.shareId !== shareId || incoming.playbackIssue === issue) return;
+  async setCaptureAudio(track?: MediaStreamTrack) {
+    const capture = this.capture;
+    if (!capture || this.stopped) return;
+    const previous = capture.getAudioTracks()[0];
+    if (track === previous) return;
+    if (previous) capture.removeTrack(previous);
+    if (track) capture.addTrack(track);
+    const sync = () => Promise.allSettled(Array.from(this.peers.values(), ({ peer }) => peer.syncAudio()));
+    const results = await sync();
+    if (this.capture !== capture || capture.getAudioTracks()[0] !== track || this.stopped) return;
+    if (!results.some(({ status }) => status === 'rejected')) return;
+    if (track) capture.removeTrack(track);
+    if (previous?.readyState === 'live') capture.addTrack(previous);
+    await sync();
+    throw new Error('Could not attach the capture audio track');
+  }
+
+  reportPlayback(id: string, shareId: string, event: PlaybackEvent, code?: number) {
+    const slot = this.peers.get(id);
+    const incoming = slot?.incoming;
+    if (!incoming || incoming.shareId !== shareId) return;
+    const mediaCode = code !== undefined && [1, 2, 3, 4].includes(code) ? ` · MediaError ${code}` : '';
+    slot.peer.trace.record(`播放器 · ${playbackLabels[event]}${mediaCode}`);
+    if (event === 'waiting' || event === 'stalled') return;
+    const issue = event === 'playing' ? undefined : event;
+    if (incoming.playbackIssue === issue) return;
     incoming.playbackIssue = issue;
     this.update();
   }

@@ -5,6 +5,10 @@ const candidateTypes = ['host', 'srflx', 'prflx', 'relay'] as const;
 type CandidateType = typeof candidateTypes[number];
 type Route = { local: CandidateType | null; remote: CandidateType | null };
 export type PlaybackIssue = 'blocked' | 'error';
+export type PlaybackEvent = PlaybackIssue | 'playing' | 'waiting' | 'stalled';
+export const playbackLabels: Record<PlaybackEvent, string> = {
+  playing: '正在播放', waiting: '等待视频数据', stalled: '取流停滞', blocked: '浏览器阻止播放', error: '播放失败',
+};
 export type ConnectionState = {
   state: RTCPeerConnectionState | 'unavailable';
   iceState?: RTCIceConnectionState;
@@ -113,6 +117,15 @@ export function mediaConnectionStatus({ state, iceState, negotiationFailed }: Co
   if (negotiationFailed) return '画面协商失败';
   if (iceState === 'checking') return '正在检查媒体连接';
   return '正在协商画面';
+}
+
+export function shouldShowVideoLoader({ state, iceState, negotiationFailed }: ConnectionState, video: VideoState) {
+  if (video.active || video.wanted === 'off' || video.playbackIssue || negotiationFailed) return false;
+  if (iceState === 'failed' || iceState === 'disconnected' || iceState === 'closed') return false;
+  if (state !== 'new' && state !== 'connecting' && state !== 'connected') return false;
+  if (video.applied !== 'off') return true;
+  if (video.rejected || [video.restriction, video.senderReason].some((reason) => reason === 'pressure' || reason === 'budget')) return false;
+  return state !== 'connected' || Boolean(video.pending);
 }
 
 export function receivedVideoStatus(video: VideoState, stats: ConnectionSample | null) {

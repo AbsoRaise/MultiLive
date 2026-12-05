@@ -3,10 +3,14 @@ import { rm, writeFile } from 'node:fs/promises';
 import type { BrowserContext, Locator, Page } from '@playwright/test';
 
 const relay = process.env.PLAYWRIGHT_RELAY === '1';
-type TestWindow = Window & { testPeerConnections: RTCPeerConnection[] };
+type TestWindow = Window & {
+  testPeerConnections: RTCPeerConnection[];
+  testMicrophone?: MediaStreamTrack;
+  testCopiedSummary?: string;
+};
 
-async function installTestCapture(context: BrowserContext, color: string, fullHd = false) {
-  await context.addInitScript(({ fill, fullHd }) => {
+async function installTestCapture(context: BrowserContext, color: string, fullHd = false, audio?: { screen: boolean; portrait?: boolean }) {
+  await context.addInitScript(({ fill, fullHd, audio }) => {
     const peers: RTCPeerConnection[] = [];
     (window as unknown as TestWindow).testPeerConnections = peers;
     window.RTCPeerConnection = new Proxy(window.RTCPeerConnection, {
@@ -16,13 +20,30 @@ async function installTestCapture(context: BrowserContext, color: string, fullHd
         return peer;
       },
     });
+    function tone() {
+      const context = new AudioContext();
+      const oscillator = context.createOscillator();
+      const destination = context.createMediaStreamDestination();
+      oscillator.connect(destination);
+      oscillator.start();
+      void context.resume();
+      return destination.stream.getAudioTracks()[0];
+    }
+    if (audio) {
+      Object.defineProperty(navigator.mediaDevices, 'getUserMedia', { value: async () => {
+        const track = tone();
+        (window as unknown as TestWindow).testMicrophone = track;
+        return new MediaStream([track]);
+      } });
+    }
     let selections = 0;
-    Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: async () => {
+    Object.defineProperty(navigator.mediaDevices, 'getDisplayMedia', { value: async (options: DisplayMediaStreamOptions) => {
+      if (audio && options.audio !== true) throw new Error('Expected a native audio request');
       selections++;
       if (selections === 2) throw new DOMException('Cancelled', 'NotAllowedError');
       const canvas = document.createElement('canvas');
-      canvas.width = fullHd ? 1920 : selections === 1 ? 640 : 480;
-      canvas.height = fullHd ? 1080 : 360;
+      canvas.width = fullHd ? 1920 : audio?.portrait ? 360 : selections === 1 ? 640 : 480;
+      canvas.height = fullHd ? 1080 : audio?.portrait ? 640 : 360;
       const ctx = canvas.getContext('2d')!;
       let frame = 0;
       const draw = () => {
@@ -33,6 +54,7 @@ async function installTestCapture(context: BrowserContext, color: string, fullHd
       };
       draw();
       const stream = canvas.captureStream(24);
+      if (audio?.screen) stream.addTrack(tone());
       const track = stream.getVideoTracks()[0];
       const timer = window.setInterval(() => {
         if (track.readyState === 'ended') window.clearInterval(timer);
@@ -40,7 +62,7 @@ async function installTestCapture(context: BrowserContext, color: string, fullHd
       }, 42);
       return stream;
     } });
-  }, { fill: color, fullHd });
+  }, { fill: color, fullHd, audio });
 }
 
 async function playing(locator: Locator, width: number) {
@@ -69,11 +91,99 @@ async function expectRelayPair(page: Page) {
   }), { timeout: 15_000 }).toEqual({ local: 'relay', remote: 'relay', carriesTraffic: true });
 }
 
+test('plays only the focused share and releases the microphone when sharing stops', async ({ browser, baseURL }) => {
+  test.skip(relay, 'The audio focus behaviour is independent of the ICE path.');
+  const contexts = await Promise.all([browser.newContext(), browser.newContext(), browser.newContext()]);
+  const [host, guest, watcher] = await Promise.all(contexts.map((context) => context.newPage()));
+  try {
+    await installTestCapture(contexts[0], '#10696b', false, { screen: true });
+    await installTestCapture(contexts[1], '#274675', false, { screen: false, portrait: true });
+    await host.goto(baseURL!);
+    await host.getByLabel('昵称').fill('共享甲');
+    await host.getByRole('button', { name: '创建房间' }).click();
+    await host.getByRole('button', { name: /房间号 .*打开邀请/ }).click();
+    const invite = await host.getByRole('textbox', { name: '邀请链接' }).inputValue();
+    await host.keyboard.press('Escape');
+    for (const [index, page] of [guest, watcher].entries()) {
+      await page.goto(invite);
+      await page.getByLabel('昵称').fill(index === 0 ? '共享乙' : '观众');
+      await page.getByRole('button', { name: '加入房间' }).click();
+    }
+    await Promise.all([host, guest].map((page) => page.getByRole('button', { name: '共享屏幕' }).click()));
+    await expect(guest.getByRole('button', { name: '麦克风', exact: true })).toHaveAttribute('aria-pressed', 'false');
+    await guest.getByRole('button', { name: '麦克风', exact: true }).click();
+    await expect(guest.getByRole('button', { name: '麦克风', exact: true })).toHaveAttribute('aria-pressed', 'true');
+    await guest.getByRole('slider', { name: '麦克风音量' }).fill('35');
+
+    const audio = watcher.getByTestId('focused-audio');
+    async function playsSelected(name: string) {
+      const video = watcher.getByRole('region', { name, exact: true }).getByTestId('remote-video');
+      await expect(video).toBeVisible();
+      await expect.poll(() => video.evaluate((element: HTMLVideoElement) => {
+        const output = document.querySelector<HTMLAudioElement>('[data-testid="focused-audio"]');
+        const actual = (output?.srcObject as MediaStream | null)?.getAudioTracks()[0];
+        const expected = (element.srcObject as MediaStream | null)?.getAudioTracks()[0];
+        return Boolean(actual && actual === expected && element.muted);
+      })).toBe(true);
+    }
+    await watcher.getByRole('button', { name: '查看 共享甲' }).click();
+    await playsSelected('共享甲');
+    await watcher.getByRole('button', { name: '查看 共享乙' }).click();
+    await playsSelected('共享乙');
+    const portrait = watcher.getByRole('region', { name: '共享乙', exact: true }).getByTestId('remote-video');
+    await expect.poll(() => portrait.evaluate((video: HTMLVideoElement) => {
+      if (!video.videoHeight || video.videoWidth >= video.videoHeight) return Infinity;
+      return Math.abs(video.clientWidth / video.clientHeight - video.videoWidth / video.videoHeight);
+    })).toBeLessThan(0.01);
+    await watcher.getByRole('slider', { name: '播放音量' }).fill('40');
+    await expect.poll(() => audio.evaluate((element: HTMLAudioElement) => element.volume)).toBe(0.4);
+    await watcher.getByRole('button', { name: '网格布局' }).click();
+    await expect.poll(() => audio.evaluate((element: HTMLAudioElement) => element.srcObject)).toBeNull();
+    const hostPlayer = watcher.getByRole('region', { name: '共享甲', exact: true });
+    await hostPlayer.getByRole('button', { name: '全屏', exact: true }).click();
+    await playsSelected('共享甲');
+    await hostPlayer.getByRole('button', { name: '退出全屏', exact: true }).click();
+    await expect.poll(() => audio.evaluate((element: HTMLAudioElement) => element.srcObject)).toBeNull();
+    await guest.getByRole('button', { name: '停止共享' }).click();
+    await expect.poll(() => guest.evaluate(() => (window as unknown as TestWindow).testMicrophone?.readyState)).toBe('ended');
+  } finally { await Promise.all(contexts.map((ctx) => ctx.close())); }
+});
+
+test('shows the original lobby loading GIF and a still frame for reduced motion', async ({ page }) => {
+  test.skip(relay, 'The lobby UI does not depend on the ICE path.');
+  let unblock!: () => void;
+  const pending = new Promise<void>((resolve) => { unblock = resolve; });
+  await page.route('**/api/rooms', async (route) => {
+    await pending;
+    await route.fulfill({ status: 503, json: {} });
+  });
+  try {
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await page.goto('/');
+    await page.getByLabel('昵称').fill('加载预览');
+    await page.getByRole('button', { name: '创建房间' }).click();
+    await expect(page.getByRole('button', { name: '正在连接…' })).toBeDisabled();
+    const mascot = page.locator('.entry-card .loading-mascot img');
+    const loadedSource = () => mascot.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth === 170 ? img.currentSrc : '');
+    await expect.poll(loadedSource).toMatch(/\.gif$/);
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await expect.poll(loadedSource).toMatch(/\.png$/);
+    unblock();
+    await expect(page.getByRole('alert')).toHaveText('房间服务暂不可用，请稍后重试。');
+    await expect(mascot).toHaveCount(0);
+  } finally { unblock(); }
+});
+
 test(`invite, simultaneous bidirectional media, replace, stop, and leave (${relay ? 'forced TURN' : 'standard ICE'})`, async ({ browser, baseURL }) => {
   const left = await browser.newContext();
   const right = await browser.newContext();
   await installTestCapture(left, '#0b7564');
   await installTestCapture(right, '#415eb1');
+  await left.addInitScript(() => {
+    Object.defineProperty(navigator.clipboard, 'writeText', {
+      value: async (text: string) => { (window as unknown as TestWindow).testCopiedSummary = text; },
+    });
+  });
   await right.addInitScript(() => {
     Object.defineProperty(navigator.clipboard, 'writeText', {
       value: () => Promise.reject(new DOMException('Clipboard blocked for this test', 'NotAllowedError')),
@@ -88,7 +198,7 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     await a.getByLabel('昵称').fill('测试甲');
     await a.getByRole('button', { name: '创建房间' }).click();
     await expect(a.getByText('房间已连接')).toBeVisible();
-    await a.getByRole('button', { name: '邀请成员', exact: true }).click();
+    await a.getByRole('button', { name: /房间号 .*打开邀请/ }).click();
     const invitation = a.getByRole('dialog', { name: '邀请成员' });
     const invite = await invitation.getByRole('textbox', { name: '邀请链接' }).inputValue();
     expect(new URL(invite).hash).toMatch(/^#invite=[\w-]+\.[\w-]+$/);
@@ -123,6 +233,10 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     await diagnostics.getByRole('button', { name: '复制诊断摘要' }).click();
     const summary = await diagnostics.getByRole('textbox', { name: '诊断摘要' }).inputValue();
     expect(summary).toContain('收帧 / 解码帧');
+    expect(summary).toMatch(/接收视频包 \/ 解码帧（累计） [1-9]\d* \/ [1-9]\d*/);
+    expect(summary).toMatch(/发送视频包 \/ 编码帧（累计） [1-9]\d* \/ [1-9]\d*/);
+    expect(summary).toContain('已收到共享端回复');
+    expect(summary).toContain('播放器 · 正在播放');
     expect(summary).not.toMatch(/测试甲|#invite=|127\.0\.0\.1|v=0/);
     await b.keyboard.press('Escape');
     await expect(diagnostics).toHaveCount(0);
@@ -193,7 +307,19 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     await expect.poll(() => remaining.evaluate((video: HTMLVideoElement) => video.getVideoPlaybackQuality().totalVideoFrames)).toBeGreaterThan(before);
     await a.evaluate(() => {
       const peer = (window as unknown as TestWindow).testPeerConnections.find((pc) => pc.connectionState === 'connected')!;
-      Object.defineProperties(peer, { connectionState: { value: 'failed' }, iceConnectionState: { value: 'failed' } });
+      Object.defineProperties(peer, {
+        connectionState: { value: 'failed' }, iceConnectionState: { value: 'failed' },
+        getStats: { value: async () => new Map([
+          ['private-pair', { id: 'private-pair', type: 'candidate-pair', state: 'failed',
+            requestsSent: 9, responsesReceived: 0, requestsReceived: 4, responsesSent: 4,
+            localCandidateId: '192.0.2.50', remoteCandidateId: '203.0.113.50' }],
+          ['192.0.2.50', { id: '192.0.2.50', type: 'local-candidate', candidateType: 'srflx', protocol: 'udp', address: '192.0.2.50' }],
+          ['203.0.113.50', { id: '203.0.113.50', type: 'remote-candidate', candidateType: 'host', protocol: 'udp', address: '203.0.113.50' }],
+        ]) },
+        restartIce: { value() {} },
+      });
+      peer.dispatchEvent(Object.assign(new Event('icecandidateerror'), { errorCode: 701, url: 'turn:private.example' }));
+      peer.dispatchEvent(new Event('iceconnectionstatechange'));
       peer.dispatchEvent(new Event('connectionstatechange'));
     });
     await expect(a.getByText('房间已连接')).toBeVisible();
@@ -201,6 +327,25 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     const failedConnection = a.getByRole('dialog', { name: '连接诊断' }).getByRole('region', { name: '测试乙 的媒体连接' });
     await expect(failedConnection.getByText('ICE 连接失败', { exact: true })).toBeVisible();
     await expect(failedConnection.getByText(/^\d+ ms$/)).toHaveCount(0);
+    await expect(failedConnection.getByText('9 / 0', { exact: true })).toBeVisible();
+    await expect(failedConnection.getByText('4 / 4', { exact: true })).toBeVisible();
+    await expect(failedConnection.getByText(/本端发出的检查未观测到响应/)).toBeVisible();
+    await failedConnection.getByText('逐候选对 ICE 检查', { exact: true }).click();
+    await expect(failedConnection.getByText(/srflx → host · udp · failed/)).toBeVisible();
+    await expect(failedConnection.getByText('701', { exact: true })).toBeVisible();
+    await expect(failedConnection.getByText(/ICE · failed/)).toBeVisible();
+    await a.keyboard.press('Escape');
+    await a.getByRole('button', { name: '重连画面' }).click();
+    await a.getByRole('button', { name: '诊断 测试乙 的画面' }).click();
+    await expect(failedConnection.getByText('上一次重连前的媒体诊断')).toBeVisible();
+    await a.getByRole('button', { name: '复制诊断摘要' }).click();
+    await expect(a.getByText('已复制诊断摘要。')).toBeVisible();
+    const failedSummary = await a.evaluate(() => (window as unknown as TestWindow).testCopiedSummary);
+    expect(failedSummary).toMatch(/上一次重连前的媒体诊断[\s\S]*ICE 发出请求 \/ 收到响应 9 \/ 0/);
+    expect(failedSummary).toContain('ICE 收到请求 / 发出响应 4 / 4');
+    expect(failedSummary).toContain('srflx → host · udp · failed');
+    expect(failedSummary).toContain('优先排查回程');
+    expect(failedSummary).not.toMatch(/private-pair|private\.example|192\.0\.2\.50|203\.0\.113\.50|#invite=|测试乙/);
     await a.keyboard.press('Escape');
     await b.getByRole('button', { name: '离开房间' }).click();
     await expect(a.getByText('等待对方加入').first()).toBeVisible();

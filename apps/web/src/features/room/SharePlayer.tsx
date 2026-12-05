@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { CSSProperties, SyntheticEvent } from 'react';
 import { Avatar, Icon } from '../../components/ui';
-import { mediaConnectionStatus } from '../../connection-diagnostics';
-import type { PlaybackIssue } from '../../connection-diagnostics';
+import { LoadingMascot } from '../../components/LoadingMascot';
+import { mediaConnectionStatus, shouldShowVideoLoader } from '../../connection-diagnostics';
+import type { PlaybackEvent } from '../../connection-diagnostics';
 import type { RemoteShare, Room } from '../../room';
 
 export type ShareView = {
@@ -14,8 +16,9 @@ export type ShareView = {
   remote?: RemoteShare;
 };
 
-function StreamVideo({ stream, active, muted, testId, onPlayback }: {
-  stream: MediaStream; active: boolean; muted: boolean; testId: string; onPlayback?: (issue?: PlaybackIssue) => void;
+function StreamVideo({ stream, active, testId, onPlayback, onAspectRatio }: {
+  stream: MediaStream; active: boolean; testId: string; onPlayback?: (event: PlaybackEvent, code?: number) => void;
+  onAspectRatio?: (ratio: number) => void;
 }) {
   const video = useRef<HTMLVideoElement>(null);
   useEffect(() => {
@@ -32,9 +35,17 @@ function StreamVideo({ stream, active, muted, testId, onPlayback }: {
       if (current && name !== 'AbortError') onPlayback?.(name === 'NotAllowedError' ? 'blocked' : 'error');
     });
     return () => { current = false; };
-  }, [stream, active, muted, onPlayback]);
-  return <video ref={video} className="screen-media" data-testid={testId} muted={muted} autoPlay playsInline hidden={!active} aria-hidden="true"
-    onPlaying={() => onPlayback?.()} onError={() => { if (active) onPlayback?.('error'); }}/>;
+  }, [stream, active, onPlayback]);
+  function measure(event: SyntheticEvent<HTMLVideoElement>) {
+    const { videoWidth, videoHeight } = event.currentTarget;
+    if (videoWidth && videoHeight) onAspectRatio?.(videoWidth / videoHeight);
+  }
+  return <video ref={video} className="screen-media" data-testid={testId} muted autoPlay playsInline hidden={!active} aria-hidden="true"
+    onLoadedMetadata={measure} onResize={measure}
+    onPlaying={() => { if (active) onPlayback?.('playing'); }}
+    onWaiting={() => { if (active) onPlayback?.('waiting'); }}
+    onStalled={() => { if (active) onPlayback?.('stalled'); }}
+    onError={({ currentTarget }) => { if (active) onPlayback?.('error', currentTarget.error?.code); }}/>;
 }
 
 export function remoteShareView(share: RemoteShare): ShareView {
@@ -52,21 +63,22 @@ export function remoteShareView(share: RemoteShare): ShareView {
   return { id: share.shareId, member: share.member, label: share.member.name, detail, stream: share.stream, active, remote: share };
 }
 
-export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenActive }: {
+export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenActive, onEnableAudio }: {
   view: ShareView; room: Room | null; onNotice: (message: string) => void;
-  onDiagnostics: (memberId: string) => void; fullscreenActive: boolean;
+  onDiagnostics: (memberId: string) => void; fullscreenActive: boolean; onEnableAudio?: () => void;
 }) {
-  const [listening, setListening] = useState(false);
+  const [aspectRatio, setAspectRatio] = useState<number>();
   const panel = useRef<HTMLElement>(null);
   const { member, remote, active, stream } = view;
   const pinned = remote?.wanted === 'hd';
   const hd = active && (remote?.applied === 'hd' || remote?.applied === 'hd-low');
-  const hasAudio = Boolean(remote && active && stream.getAudioTracks().some((track) => !track.muted && track.readyState === 'live'));
+  const dimensions = active && aspectRatio ? { '--frame-ratio': aspectRatio } as CSSProperties : undefined;
   const connection = remote?.diagnostic.connection;
+  const loading = remote ? shouldShowVideoLoader(remote.diagnostic.connection, remote) : false;
   const broken = connection?.state === 'failed' || connection?.state === 'disconnected';
   const shareId = remote?.shareId;
-  const reportPlayback = useCallback((issue?: PlaybackIssue) => {
-    if (shareId) room?.reportPlayback(member.id, shareId, issue);
+  const reportPlayback = useCallback((event: PlaybackEvent, code?: number) => {
+    if (shareId) room?.reportPlayback(member.id, shareId, event, code);
   }, [member.id, room, shareId]);
 
   async function fullscreen() {
@@ -77,12 +89,13 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
     } catch { onNotice('当前无法打开全屏。'); }
   }
 
-  return <section className={`player${pinned ? ' player-pinned' : ''}`} aria-label={view.label} data-share-id={view.id} ref={panel}>
+  return <section className={`player${pinned ? ' player-pinned' : ''}`} style={dimensions} aria-label={view.label} data-share-id={view.id} ref={panel}>
     <div className="player-media">
-      <StreamVideo stream={stream} active={active} muted={!listening || !hasAudio} testId={remote ? 'remote-video' : 'local-video'}
-        onPlayback={remote ? reportPlayback : undefined}/>
+      <StreamVideo stream={stream} active={active} testId={remote ? 'remote-video' : 'local-video'}
+        onAspectRatio={setAspectRatio} onPlayback={remote ? reportPlayback : undefined}/>
       {active ? <span className="live-badge"><i/>{remote ? '正在共享' : '本地预览'}</span>
-        : <div className="player-placeholder"><Icon name="monitor" size={25}/></div>}
+        : loading ? <div className="player-placeholder is-loading" role="status"><LoadingMascot/><span>{view.detail}</span></div>
+          : <div className="player-placeholder"><Icon name="monitor" size={25}/></div>}
       {hd && <span className="hd-mark">HD</span>}
     </div>
     <div className="player-bar">
@@ -90,7 +103,7 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
       <div className="player-caption"><strong title={view.label}>{view.label}</strong><span>{view.detail}</span></div>
       <div className="player-actions">
         {remote && <button type="button" className={`quality-button${pinned ? ' quality-on' : ''}`} aria-label={`画质 ${member.name}：${pinned ? '高清' : '流畅'}`} title={fullscreenActive ? '全屏时优先请求高清' : pinned ? '切换到流畅' : '切换到高清'} disabled={fullscreenActive} onClick={() => room?.setQuality(member.id, pinned ? 'preview' : 'hd')}>{pinned ? '高清' : '流畅'}</button>}
-        {hasAudio && <button type="button" className="icon-button player-icon" aria-label={listening ? '静音' : '播放声音'} title={listening ? '静音' : '播放声音'} onClick={() => setListening(!listening)}><Icon name={listening ? 'volume' : 'muted'} size={17}/></button>}
+        {onEnableAudio && <button type="button" className="quality-button" onClick={onEnableAudio}><Icon name="volume" size={15}/>启用声音</button>}
         {(active || fullscreenActive) && <button type="button" className="icon-button player-icon" aria-label={fullscreenActive ? '退出全屏' : '全屏'} title={fullscreenActive ? '退出全屏' : '全屏'} onClick={() => void fullscreen()}><Icon name="fullscreen" size={16}/></button>}
         {remote?.member.shareTier === 'overflow' && <button type="button" className="icon-button player-icon" aria-label="停止观看" title="停止观看超额画面" onClick={() => room?.setQuality(member.id, 'off')}><Icon name="close" size={16}/></button>}
         {remote && (!active || remote.diagnostic.videoStatus || remote.rejected || broken) && !fullscreenActive &&
@@ -107,7 +120,7 @@ export function ShareThumbnail({ view, selected, onSelect }: { view: ShareView; 
   const pinned = view.remote?.wanted === 'hd';
   return <button type="button" className={`thumbnail${selected ? ' thumbnail-current' : ''}`} aria-pressed={selected} aria-label={`查看 ${view.label}`} onClick={onSelect}>
     <span className="thumb-art">
-      <StreamVideo stream={view.stream} active={view.active} muted testId={view.remote ? 'remote-thumbnail' : 'local-thumbnail'}/>
+      <StreamVideo stream={view.stream} active={view.active} testId={view.remote ? 'remote-thumbnail' : 'local-thumbnail'}/>
       {!view.active && <span className="player-placeholder"><Icon name="monitor" size={19}/></span>}
       {(pinned || selected) && <span className="thumb-badge">{pinned ? '高清' : '主画面'}</span>}
     </span>

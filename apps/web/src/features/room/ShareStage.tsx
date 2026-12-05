@@ -4,8 +4,9 @@ import type { RemoteShare, Room } from '../../room';
 import { remoteShareView, SharePlayer, ShareThumbnail } from './SharePlayer';
 import type { ShareView } from './SharePlayer';
 import { captureLabel, STANDARD_SHARES } from './use-room';
+import { useSharePlayback } from './use-share-playback';
 
-export function ShareStage({ room, shares, self, local, shareCount, overflowCount, alone, onNotice, onDiagnostics }: {
+export function ShareStage({ room, shares, self, local, shareCount, overflowCount, alone, onNotice, onDiagnostics, playbackVolume }: {
   room: Room | null;
   shares: RemoteShare[];
   self: { id: string; name: string; shareId?: string | null };
@@ -15,6 +16,7 @@ export function ShareStage({ room, shares, self, local, shareCount, overflowCoun
   alone: boolean;
   onNotice: (message: string) => void;
   onDiagnostics: (memberId: string) => void;
+  playbackVolume: number;
 }) {
   const [layout, setLayout] = useState<'focus' | 'grid'>('focus');
   const [selected, setSelected] = useState('');
@@ -34,8 +36,14 @@ export function ShareStage({ room, shares, self, local, shareCount, overflowCoun
   if (local) visible.push({ id: self.shareId ?? self.id, member: self, label: '我的预览', detail: captureLabel(local), stream: local, active: true });
   const focused = visible.find((view) => view.id === selected) ?? pinned[0] ?? visible[0];
   const players: ShareView[] = layout === 'grid' ? visible : focused ? [focused, ...pinned.filter((view) => view !== focused)] : [];
+  const audible = fullscreen ? players.find((view) => view.id === fullscreen) : layout === 'focus' ? focused : undefined;
+  const audioTrack = audible?.remote && audible.active && audible.remote.diagnostic.connection.state === 'connected'
+    ? audible.stream.getAudioTracks().find((track) => track.readyState === 'live' && !track.muted)
+    : undefined;
+  const { audio, needsPlaybackPermission, play } = useSharePlayback(audioTrack, playbackVolume);
 
   return <section className="stage" aria-label="观看区">
+    <audio ref={audio} data-testid="focused-audio" hidden/>
     <div className="stage-heading">
       <div className="stage-title"><Icon name="monitor" size={19}/><h2>共享画面</h2><span>{visible.length} 路</span></div>
       <div className="layout-toggle" role="group" aria-label="画面布局">
@@ -45,7 +53,8 @@ export function ShareStage({ room, shares, self, local, shareCount, overflowCoun
     </div>
     {players.length > 0 ? <div className={`players${players.length > 1 ? ' players-multi' : ''}`}>
       {players.map((view) => <SharePlayer key={view.id} view={view} room={room} onNotice={onNotice}
-        onDiagnostics={onDiagnostics} fullscreenActive={fullscreen === view.id}/>)}
+        onDiagnostics={onDiagnostics} fullscreenActive={fullscreen === view.id}
+        onEnableAudio={needsPlaybackPermission && audible?.id === view.id ? play : undefined}/>)}
     </div> : <div className="stage-empty"><span className="modal-icon"><Icon name="monitor" size={25}/></span><strong>{alone ? '等待对方加入' : '还没有人开始共享'}</strong><p>共享屏幕，或等待其他成员开始共享。</p></div>}
     <section className="preview-section" aria-label="缩略画面">
       <div className="preview-heading">

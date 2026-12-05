@@ -23,6 +23,8 @@ const icons = {
   fullscreen: <path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5"/>,
   muted: <path d="M11 5 6 9H3v6h3l5 4V5Zm5 5 4 4m0-4-4 4"/>,
   volume: <path d="M11 5 6 9H3v6h3l5 4V5Zm4 4a4 4 0 0 1 0 6m2-8a7 7 0 0 1 0 10"/>,
+  mic: <><rect x="9" y="3" width="6" height="12" rx="3"/><path d="M6 10v2a6 6 0 0 0 12 0v-2m-6 8v3m-3 0h6"/></>,
+  qr: <><rect x="3" y="3" width="6" height="6" rx="1"/><rect x="15" y="3" width="6" height="6" rx="1"/><rect x="3" y="15" width="6" height="6" rx="1"/><path d="M15 15h2v2h4m-6 4h2m4-1v1"/></>,
   close: <path d="m6 6 12 12M18 6 6 18"/>,
   arrow: <path d="M5 12h14m-6-6 6 6-6 6"/>,
   check: <path d="m5 12 4 4L19 6"/>,

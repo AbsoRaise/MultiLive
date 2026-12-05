@@ -2,6 +2,7 @@ import { useState } from 'react';
 import type { FormEvent } from 'react';
 import type { Session } from '@multi-live/protocol';
 import { Brand, Icon } from '../components/ui';
+import { LoadingMascot } from '../components/LoadingMascot';
 import { clearIncomingInvite, enterRoom, hasIncomingInvite } from '../features/room/session';
 
 export function LobbyPage({ onEnter }: { onEnter: (session: Session) => void }) {
@@ -32,7 +33,7 @@ export function LobbyPage({ onEnter }: { onEnter: (session: Session) => void }) 
     <header className="app-header"><Brand/></header>
     <main className="lobby-center">
       <form className="entry-card" onSubmit={submit}>
-        <span className="modal-icon"><Icon name={joining ? 'link' : 'share'} size={24}/></span>
+        <span className="modal-icon lobby-loading-icon">{busy ? <LoadingMascot/> : <Icon name={joining ? 'link' : 'share'} size={24}/>}</span>
         <h1>{joining ? '连接共享房间' : '创建共享房间'}</h1>
         <p>{incoming ? '输入昵称，加入邀请中的房间。' : joining ? '粘贴房主发来的邀请链接。' : '输入昵称，开始本次共享会话。'}</p>
         {!incoming && <div className="panel-segments" role="group" aria-label="进入方式">

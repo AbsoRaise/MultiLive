@@ -2,8 +2,8 @@ import { useRef, useState } from 'react';
 import { Icon, Modal } from '../../components/ui';
 import { InviteQr } from '../../components/InviteQr';
 
-export function InviteDialog({ link, onClose }: { link: string; onClose: () => void }) {
-  const [showQr, setShowQr] = useState(false);
+export function InviteDialog({ link, onClose, initialQr = false }: { link: string; onClose: () => void; initialQr?: boolean }) {
+  const [showQr, setShowQr] = useState(initialQr);
   const [feedback, setFeedback] = useState('');
   const field = useRef<HTMLInputElement>(null);
 

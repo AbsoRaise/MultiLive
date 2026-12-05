@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Session } from '@multi-live/protocol';
 import { emptyRoom, Room, SharingError } from '../../room';
+import { ShareAudioMixer } from './share-audio';
 
 export const STANDARD_SHARES = 4;
 export const MAX_MEMBERS = 8;
@@ -33,12 +34,18 @@ export function useRoom(session: Session) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
   const [local, setLocal] = useState<MediaStream | null>(null);
-  const [audio, setAudio] = useState(false);
+  const [microphoneOn, setMicrophoneOn] = useState(false);
+  const [microphoneBusy, setMicrophoneBusy] = useState(false);
+  const [microphoneVolume, setMicrophoneVolume] = useState(100);
   const [confirmOverflow, setConfirmOverflow] = useState(false);
   const room = useRef<Room | null>(null);
   const localRef = useRef<MediaStream | null>(null);
   const choosing = useRef(false);
+  const mixer = useRef<ShareAudioMixer | null>(null);
+  const microphoneTask = useRef<{ context?: AudioContext } | null>(null);
+  const microphoneLevel = useRef(100);
   const captureSupported = Boolean(navigator.mediaDevices?.getDisplayMedia);
+  const microphoneSupported = typeof navigator.mediaDevices?.getUserMedia === 'function' && typeof window.AudioContext === 'function';
   const members = state.members.filter((member) => member.online);
   const shareCount = members.filter((member) => member.shareTier === 'standard').length;
 
@@ -52,27 +59,110 @@ export function useRoom(session: Session) {
       current.close();
       stopTracks(localRef.current);
       localRef.current = null;
+      releaseMicrophone();
     };
   }, [session]);
+
+  function releaseMicrophone() {
+    const context = microphoneTask.current?.context;
+    microphoneTask.current = null;
+    if (mixer.current) mixer.current.close();
+    else if (context && context.state !== 'closed') void context.close().catch(() => undefined);
+    mixer.current = null;
+  }
 
   function leave() {
     room.current?.close(true);
     room.current = null;
     stopTracks(localRef.current);
     localRef.current = null;
+    releaseMicrophone();
   }
 
   async function stopCapture(expected = localRef.current) {
     if (!expected || localRef.current !== expected) return;
     localRef.current = null;
     stopTracks(expected);
+    releaseMicrophone();
+    setMicrophoneOn(false);
+    setMicrophoneBusy(false);
     setLocal(null);
     await room.current?.setCapture(null).catch(() => undefined);
   }
 
+  function changeMicrophoneVolume(volume: number) {
+    microphoneLevel.current = volume;
+    setMicrophoneVolume(volume);
+    mixer.current?.setVolume(volume);
+  }
+
+  async function detachMicrophone(current: Room, attached: ShareAudioMixer) {
+    if (mixer.current !== attached) return;
+    mixer.current = null;
+    attached.close();
+    setMicrophoneOn(false);
+    try {
+      await current.setCaptureAudio(localRef.current?.getAudioTracks()[0]);
+    } catch {
+      if (room.current === current) setNotice('麦克风已关闭，恢复共享来源的音频失败。');
+    }
+  }
+
+  async function toggleMicrophone() {
+    const current = room.current;
+    const capture = localRef.current;
+    if (!current || !capture || !microphoneSupported || microphoneTask.current || choosing.current) return;
+    const task: { context?: AudioContext } = {};
+    microphoneTask.current = task;
+    setMicrophoneBusy(true);
+    setNotice('');
+    let input: MediaStream | null = null;
+    let attached: ShareAudioMixer | undefined;
+    try {
+      if (mixer.current) {
+        await detachMicrophone(current, mixer.current);
+        return;
+      }
+      const context = new AudioContext();
+      task.context = context;
+      const resumed = context.resume();
+      void resumed.catch(() => undefined);
+      input = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+      if (microphoneTask.current !== task || room.current !== current || localRef.current !== capture) return;
+      await resumed;
+      if (microphoneTask.current !== task) return;
+      const microphone = input.getAudioTracks()[0];
+      if (microphone?.readyState !== 'live') throw new Error('No live microphone track');
+      attached = new ShareAudioMixer(context, input, microphoneLevel.current);
+      mixer.current = attached;
+      input = null;
+      attached.setScreen(capture.getAudioTracks()[0]);
+      await current.setCaptureAudio(attached.track);
+      if (microphoneTask.current !== task || mixer.current !== attached) return;
+      const activeMixer = attached;
+      microphone.addEventListener('ended', () => { void detachMicrophone(current, activeMixer); }, { once: true });
+      if (microphone.readyState !== 'live') await detachMicrophone(current, activeMixer);
+      else setMicrophoneOn(true);
+    } catch (error) {
+      if (microphoneTask.current !== task) return;
+      if (attached) await detachMicrophone(current, attached);
+      if (microphoneTask.current === task) {
+        const denied = error instanceof DOMException && error.name === 'NotAllowedError';
+        setNotice(denied ? '未获麦克风权限，屏幕共享继续。' : '无法开启麦克风，屏幕共享继续。');
+      }
+    } finally {
+      stopTracks(input);
+      if (!attached && task.context && task.context.state !== 'closed') void task.context.close().catch(() => undefined);
+      if (microphoneTask.current === task) {
+        microphoneTask.current = null;
+        setMicrophoneBusy(false);
+      }
+    }
+  }
+
   async function startCapture(confirmed = false) {
     const current = room.current;
-    if (!current || !state.online || !captureSupported || choosing.current) return;
+    if (!current || !state.online || !captureSupported || choosing.current || microphoneTask.current) return;
     if (!localRef.current && shareCount >= STANDARD_SHARES && !confirmed) {
       setConfirmOverflow(true);
       return;
@@ -84,7 +174,7 @@ export function useRoom(session: Session) {
     setBusy(true);
     setNotice('');
     try {
-      const selected = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30 } }, audio });
+      const selected = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: { ideal: 30 } }, audio: true });
       next = selected;
       if (room.current !== current) return;
       const video = selected.getVideoTracks()[0];
@@ -92,14 +182,26 @@ export function useRoom(session: Session) {
       previous = localRef.current;
       localRef.current = selected;
       video.addEventListener('ended', () => { void stopCapture(selected); }, { once: true });
-      await current.setCapture(selected, confirmed);
+      const attached = mixer.current;
+      const screenAudio = selected.getAudioTracks()[0];
+      const outgoing = new MediaStream([video]);
+      const audioTrack = attached?.track ?? screenAudio;
+      if (audioTrack) outgoing.addTrack(audioTrack);
+      await current.setCapture(outgoing, confirmed);
       if (room.current !== current) return;
       stopTracks(previous);
       if (localRef.current !== selected) return;
       setLocal(selected);
       next = null;
       if (video.readyState !== 'live') await stopCapture(selected);
-      else if (audio && !selected.getAudioTracks().length) setNotice('所选来源没有可共享的音频，仍会正常共享画面。');
+      else if (attached) {
+        if (mixer.current === attached) {
+          try { attached.setScreen(screenAudio); }
+          catch { await detachMicrophone(current, attached); }
+        } else {
+          await current.setCaptureAudio(screenAudio).catch(() => setNotice('当前画面的来源音频无法发送。'));
+        }
+      }
     } catch (error) {
       if (room.current === current) {
         if (next && localRef.current === next) {
@@ -119,7 +221,8 @@ export function useRoom(session: Session) {
   }
 
   return {
-    connection, state, local, members, shareCount, captureSupported, busy, notice, setNotice, audio, setAudio,
+    connection, state, local, members, shareCount, captureSupported, busy, notice, setNotice,
+    microphoneOn, microphoneBusy, microphoneVolume, microphoneSupported, changeMicrophoneVolume, toggleMicrophone,
     confirmOverflow, cancelOverflow: () => setConfirmOverflow(false), startCapture, stopCapture, leave,
   };
 }
