@@ -8,3 +8,4 @@ test-results/
 coverage/
 tests/turn/.loss-active
 /apps/host/bin/
+/.multilive-cache/

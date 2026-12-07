@@ -1,8 +1,9 @@
 import { spawn } from 'node:child_process';
 import { statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { runPublicShare, type ShareProvider } from './public-share.ts';
-import { readRemoteOptions, resolveHost, runManagedHost, runRemoteShare } from './remote-share.ts';
+import { runPublicShare } from './public-share.ts';
+import { resolveHost, runManagedHost, runRemoteShare } from './remote-share.ts';
+import { parseShareOptions } from './share-options.ts';
 
 function openBrowser(origin: string) {
   const [command, args] = process.platform === 'win32' ? ['rundll32.exe', ['url.dll,FileProtocolHandler', origin]]
@@ -13,21 +14,7 @@ function openBrowser(origin: string) {
 }
 
 async function main() {
-  const args = process.argv.slice(2);
-  const remote = args.includes('--remote-control') ? readRemoteOptions(args) : undefined;
-  const viewOnly = args.includes('--view-only');
-  let selectedProvider: ShareProvider | undefined;
-  for (let i = 0; !remote && i < args.length; i++) {
-    if (args[i] === '--no-open' || args[i] === '--view-only') continue;
-    const value = args[i + 1];
-    if (args[i] === '--provider' && !selectedProvider && (value === 'tunl' || value === 'pinggy')) {
-      selectedProvider = value;
-      i++;
-      continue;
-    }
-    throw new Error('用法：npm run share [-- [--provider tunl|pinggy] [--view-only [--no-open]]]');
-  }
-  const provider = selectedProvider ?? 'tunl';
+  const options = parseShareOptions(process.argv.slice(2));
   const webDist = new URL('../../web/dist/', import.meta.url);
   if (!statSync(new URL('index.html', webDist), { throwIfNoEntry: false })?.isFile()) throw new Error('缺少前端构建，请运行 npm run share。');
   const stop = new AbortController();
@@ -35,10 +22,12 @@ async function main() {
   process.on('SIGINT', onStop);
   process.on('SIGTERM', onStop);
   try {
-    if (remote) {
-      await runRemoteShare({ ...remote, staticRoot: fileURLToPath(webDist), signal: stop.signal });
+    if (options.mode === 'local') {
+      await runRemoteShare({ publicOrigin: options.publicOrigin, staticRoot: fileURLToPath(webDist), signal: stop.signal });
       return;
     }
+    const { provider, noOpen } = options;
+    const viewOnly = options.mode === 'view';
     const executable = viewOnly ? undefined : resolveHost();
     const providerName = provider === 'tunl' ? 'tunl.online' : 'Pinggy';
     console.log(`正在通过 ${providerName} 启动临时 HTTPS 隧道。${viewOnly
@@ -70,7 +59,7 @@ async function main() {
           console.log('把完整邀请发给信任的观众。每次控制需在本机批准；保持管理页打开，Ctrl+C 停止共享。');
         } else {
           console.log('打开此地址创建房间，从「邀请成员」复制完整链接。保持此窗口运行，Ctrl+C 结束分享。');
-          if (!args.includes('--no-open')) openBrowser(origin);
+          if (!noOpen) openBrowser(origin);
         }
       },
     });

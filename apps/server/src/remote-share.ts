@@ -5,22 +5,8 @@ import { fileURLToPath } from 'node:url';
 import type { Session } from '@multi-live/protocol';
 import { readConfig } from './config.ts';
 import { buildServer } from './server.ts';
-
-export function publicRemoteOrigin(value: string) {
-  const url = URL.parse(value);
-  if (!url || url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
-    throw new Error('远控公网入口必须是自管的 HTTPS 站点源，不可包含账号、路径或查询参数。');
-  }
-  return url.origin;
-}
-
-export function readRemoteOptions(args: string[]) {
-  if (args.length === 1 && args[0] === '--remote-control') return { publicOrigin: undefined };
-  if (args.length === 3 && args[0] === '--remote-control' && args[1] === '--origin') {
-    return { publicOrigin: publicRemoteOrigin(args[2]!) };
-  }
-  throw new Error('用法：npm run share -- --remote-control [--origin 自管HTTPS站点]。此显式模式不启动临时隧道。');
-}
+import { isAbsolute } from 'node:path';
+export { publicRemoteOrigin, readRemoteOptions } from './share-options.ts';
 
 export function remoteInvite(origin: string, { roomId, inviteToken }: Pick<Session, 'roomId' | 'inviteToken'>) {
   if (!inviteToken) throw new Error('远控房间缺少邀请凭据。');
@@ -33,8 +19,8 @@ export function resolveHost() {
   if (process.platform !== 'win32' || process.arch !== 'x64') {
     throw new Error('原生远控仅支持 Windows x64。仅观看请用 npm run share -- --view-only。');
   }
-  const executable = fileURLToPath(new URL('../../host/bin/multilive-host.exe', import.meta.url));
-  if (!statSync(executable, { throwIfNoEntry: false })?.isFile()) {
+  const executable = process.env.MULTILIVE_HOST || fileURLToPath(new URL('../../host/bin/multilive-host.exe', import.meta.url));
+  if (!isAbsolute(executable) || !statSync(executable, { throwIfNoEntry: false })?.isFile()) {
     throw new Error('未找到 Windows Host。请按 apps/host/README.md 构建，或用 npm run share -- --view-only 仅观看。');
   }
   return executable;

@@ -7,20 +7,24 @@ import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
 
-export async function resolveOpenSsh() {
+export type OpenSshTools = { ssh: string; keygen: string };
+
+export async function resolveOpenSsh(usable?: (tools: OpenSshTools) => Promise<boolean>) {
   const windows = process.platform === 'win32';
   const suffix = windows ? '.exe' : '';
   const root = process.env.SystemRoot;
   const system = windows && root && isAbsolute(root) ? [join(root, 'System32', 'OpenSSH')] : [];
+  const preferred = process.env.MULTILIVE_OPENSSH_DIR;
   const search = (process.env.PATH ?? '').split(delimiter).map((entry) => entry.replace(/^"(.*)"$/, '$1'));
-  for (const folder of new Set([...system, ...search].filter((entry) => isAbsolute(entry)))) {
+  for (const folder of new Set((preferred ? [preferred] : [...system, ...search]).filter((entry) => isAbsolute(entry)))) {
     const ssh = join(folder, `ssh${suffix}`);
     const keygen = join(folder, `ssh-keygen${suffix}`);
     try {
       const files = await Promise.all([stat(ssh), stat(keygen)]);
       if (!files.every((file) => file.isFile())) continue;
       if (!windows) await Promise.all([access(ssh, constants.X_OK), access(keygen, constants.X_OK)]);
-      return { ssh, keygen };
+      const pair = { ssh, keygen };
+      if (!usable || await usable(pair)) return pair;
     } catch { /* Try the next directory that may contain both tools. */ }
   }
   throw new Error('找不到配套的 ssh 和 ssh-keygen，请安装完整的 OpenSSH 客户端并确认其在 PATH 中。');

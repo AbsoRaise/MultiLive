@@ -4,6 +4,8 @@
 
 ## 从源码构建
 
+用 `npm run share` 创建房间时，启动器会自动准备 FFmpeg 和 Host，按需复用或下载 Go，不需要手动运行下面的构建命令。这些命令用于开发、测试或单独启动 Host。
+
 准备 Go 1.24 或更新版本，以及支持 `gdigrab` 和 `libvpx` 的 Windows FFmpeg。在项目根目录运行：
 
 ```powershell

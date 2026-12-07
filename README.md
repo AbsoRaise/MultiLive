@@ -44,7 +44,7 @@ Windows Host 可共享本机主屏，并在本机批准后允许一名观众从�
 
 ## 临时跨网分享（无需公网 IP）
 
-分享者需要联网，并在 PATH 中安装系统 OpenSSH 客户端（Windows 可在「可选功能」中启用 **OpenSSH 客户端**）。访客不需要安装工具或注册。项目自带 [Pinggy 的主机公钥](apps/server/src/pinggy.known_hosts)，已核对 [官方 RSA 指纹](https://pinggy.io/) `SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM`。启动时只用这份记录严格校验，不需要首次手动接受，也不会修改用户或系统的 SSH 配置。MultiLive 用 OpenSSH 附带的 `ssh-keygen` 为每次启动生成一把临时 Ed25519 客户端密钥，以免账号方式认证。密钥不会写入用户的 `.ssh`，不读取现有密钥或 SSH agent；启动失败或关闭后会清理。在 Windows 上优先使用系统 OpenSSH 自带的配套 `ssh` 和 `ssh-keygen`，避免不同实现的密钥文件权限不兼容。
+分享者需要联网，访客不需要安装工具或注册。Windows x64 上会优先复用系统或现有的 OpenSSH（`ssh` 和 `ssh-keygen` 必须配套），找不到时自动准备便携版；其他平台的仅观看模式需要自行安装 OpenSSH 客户端。项目自带 [Pinggy 的主机公钥](apps/server/src/pinggy.known_hosts)，已核对 [官方 RSA 指纹](https://pinggy.io/) `SHA256:nFd5rfJMGuZXvfeRzJ/BtT3TfksAxTWMajcrHRcI7AM`。启动时只用这份记录严格校验，不需要首次手动接受，也不会修改用户或系统的 SSH 配置。MultiLive 用 OpenSSH 附带的 `ssh-keygen` 为每次启动生成一把临时 Ed25519 客户端密钥，以免账号方式认证。密钥不会写入用户的 `.ssh`，不读取现有密钥或 SSH agent；启动失败或关闭后会清理。在 Windows 上优先使用系统 OpenSSH 自带的配套 `ssh` 和 `ssh-keygen`，避免不同实现的密钥文件权限不兼容。
 
 在项目目录运行：
 
@@ -52,7 +52,9 @@ Windows Host 可共享本机主屏，并在本机批准后允许一名观众从�
 npm run share
 ```
 
-默认模式需要 Windows x64 和已构建的 [Windows Host](apps/host/README.md)。命令构建前端，在独占的回环端口启动房间服务，优先连接 tunl.online（TCP 2222）。首次失败后最多重试 3 次，每次最多等 25 秒，失败后间隔 1 秒；全部失败才会改用 Pinggy（`free.pinggy.io` 的 TCP 443）。公网 HTTPS 和 WSS 检查通过后，Host 会在本机请求确认共享主屏并打开本机管理页。**Host 就绪后，终端才输出完整的远控房间邀请**。将它发给信任的观众；每次控制请求仍需在本机批准。停止共享或按 `Ctrl+C` 会关闭房间和隧道。
+默认模式需要 **Windows x64、Node.js 22.12+（含 npm）和网络**。从源码直接启动即可：已有 npm 依赖、FFmpeg、Go 和 OpenSSH 会按需复用；缺少时自动按锁文件安装 npm 依赖，或从固定发行来源下载并校验原生工具。启动器会构建 Windows Host，并把 FFmpeg 路径传给它，无须先设置 `MULTILIVE_FFMPEG`。首次准备后，原生工具和 Host 构建产物缓存在 `.multilive-cache/`；不会修改系统 PATH 或安装服务。需要手动指定编码器时，仍可把 `MULTILIVE_FFMPEG` 设为兼容程序的绝对路径。依赖失败时不会开启隧道。
+
+准备完成后，命令构建前端，在独占的回环端口启动房间服务，优先连接 tunl.online（TCP 2222）。首次失败后最多重试 3 次，每次最多等 25 秒，失败后间隔 1 秒；全部失败才会改用 Pinggy（`free.pinggy.io` 的 TCP 443）。公网 HTTPS 和 WSS 检查通过后，Host 会在本机请求确认共享主屏并打开本机管理页。**Host 就绪后，终端才输出完整的远控房间邀请**。将它发给信任的观众；每次控制请求仍需在本机批准。停止共享或按 `Ctrl+C` 会关闭房间和隧道。
 
 不需要远控，或者分享者不是 Windows x64 时，用仅观看模式。它不启动 Host，仍可在浏览器中共享屏幕：
 

@@ -11,7 +11,7 @@
     "build:prototype": "node apps/web/build-prototype.mjs",
     "typecheck": "tsc --noEmit",
     "start": "npm run start -w @multi-live/server",
-    "share": "npm run build && node --experimental-strip-types apps/server/src/share-cli.ts",
+    "share": "node --experimental-strip-types scripts/share-bootstrap.ts",
     "test": "vitest run",
     "test:browser": "playwright test"
   },
