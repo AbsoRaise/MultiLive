@@ -41,8 +41,8 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 	encoder := flags.String("ffmpeg", "", "可信 FFmpeg 可执行文件的绝对路径")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) { return nil } else if err != nil { return err }
 	if flags.NArg() != 0 { return errors.New("独立加入时请在终端提示后粘贴邀请链接，不要把邀请作为命令参数") }
-	if runtime.GOOS != "windows" || runtime.GOARCH != "amd64" || !control.DesktopAvailable() {
-		return errors.New("需要非管理员 Windows x64 本地交互桌面；锁屏和系统服务不受支持")
+	if err := checkHostDesktop(runtime.GOOS, runtime.GOARCH, control.CheckDesktop); err != nil {
+		return err
 	}
 
 	path := *encoder
@@ -126,6 +126,16 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 			if *managed { fmt.Fprintln(output, "ready") } else { fmt.Fprintln(output, "已加入房间并共享主显示器，Ctrl+C 结束共享。") }
 		},
 	})
+}
+
+func checkHostDesktop(goos, goarch string, check func() error) error {
+	if goos != "windows" || goarch != "amd64" {
+		return errors.New("Windows Host 仅支持 Windows x64")
+	}
+	if err := check(); err != nil {
+		return fmt.Errorf("Windows Host 桌面检查失败：%w", err)
+	}
+	return nil
 }
 
 func managedPublicOrigin(raw string) (string, error) {

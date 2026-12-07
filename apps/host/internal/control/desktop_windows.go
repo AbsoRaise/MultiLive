@@ -1,6 +1,8 @@
 package control
 
 import (
+	"errors"
+	"fmt"
 	"runtime"
 	"strings"
 	"syscall"
@@ -10,19 +12,19 @@ import (
 )
 
 var (
-	user32                       = windows.NewLazySystemDLL("user32.dll")
-	kernel32                     = windows.NewLazySystemDLL("kernel32.dll")
-	wtsapi32                     = windows.NewLazySystemDLL("wtsapi32.dll")
-	getCurrentThreadID           = kernel32.NewProc("GetCurrentThreadId")
-	getProcessWindowStation      = user32.NewProc("GetProcessWindowStation")
-	getThreadDesktop             = user32.NewProc("GetThreadDesktop")
-	openInputDesktop             = user32.NewProc("OpenInputDesktop")
-	closeDesktop                 = user32.NewProc("CloseDesktop")
-	getUserObjectInformation     = user32.NewProc("GetUserObjectInformationW")
-	messageBox                   = user32.NewProc("MessageBoxW")
-	getAsyncKeyState              = user32.NewProc("GetAsyncKeyState")
-	wtsQuerySessionInformation   = wtsapi32.NewProc("WTSQuerySessionInformationW")
-	wtsFreeMemory                = wtsapi32.NewProc("WTSFreeMemory")
+	user32                     = windows.NewLazySystemDLL("user32.dll")
+	kernel32                   = windows.NewLazySystemDLL("kernel32.dll")
+	wtsapi32                   = windows.NewLazySystemDLL("wtsapi32.dll")
+	getCurrentThreadID         = kernel32.NewProc("GetCurrentThreadId")
+	getProcessWindowStation    = user32.NewProc("GetProcessWindowStation")
+	getThreadDesktop           = user32.NewProc("GetThreadDesktop")
+	openInputDesktop           = user32.NewProc("OpenInputDesktop")
+	closeDesktop               = user32.NewProc("CloseDesktop")
+	getUserObjectInformation   = user32.NewProc("GetUserObjectInformationW")
+	messageBox                 = user32.NewProc("MessageBoxW")
+	getAsyncKeyState           = user32.NewProc("GetAsyncKeyState")
+	wtsQuerySessionInformation = wtsapi32.NewProc("WTSQuerySessionInformationW")
+	wtsFreeMemory              = wtsapi32.NewProc("WTSFreeMemory")
 )
 
 const (
@@ -34,35 +36,50 @@ const (
 	vkRWin    = 0x5C
 )
 
-// DesktopAvailable never attaches to another desktop. It permits only the
-// process's usual interactive desktop in an active, non-elevated user session.
-func DesktopAvailable() bool {
+// CheckDesktop reports why the current Windows desktop is unavailable. It
+// never switches or attaches to a different desktop.
+func CheckDesktop() error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	return desktopAvailable()
+	return checkDesktop()
 }
 
-func desktopAvailable() bool {
-	return defaultInputDesktop() && standardToken() && interactiveSession()
+func DesktopAvailable() bool { return CheckDesktop() == nil }
+
+func desktopAvailable() bool { return checkDesktop() == nil }
+
+func checkDesktop() error {
+	if err := checkStandardToken(); err != nil {
+		return err
+	}
+	if err := checkInteractiveSession(); err != nil {
+		return err
+	}
+	return checkInputDesktop()
 }
 
-func defaultInputDesktop() bool {
+func defaultInputDesktop() bool { return checkInputDesktop() == nil }
+
+func checkInputDesktop() error {
 	station, _, _ := getProcessWindowStation.Call()
 	if station == 0 || !strings.EqualFold(userObjectName(station), "WinSta0") {
-		return false
+		return errors.New("进程不在交互式窗口站 WinSta0；请从已经登录的 Windows 桌面启动，不要通过后台服务启动")
 	}
 	tid, _, _ := getCurrentThreadID.Call()
 	threadDesktop, _, _ := getThreadDesktop.Call(tid)
 	if threadDesktop == 0 || !strings.EqualFold(userObjectName(threadDesktop), "Default") {
-		return false
+		return errors.New("进程不在默认用户桌面；请从正常显示桌面的终端启动")
 	}
 	const desktopReadObjects = 1
-	inputDesktop, _, _ := openInputDesktop.Call(0, 0, desktopReadObjects)
+	inputDesktop, _, callErr := openInputDesktop.Call(0, 0, desktopReadObjects)
 	if inputDesktop == 0 {
-		return false
+		return fmt.Errorf("无法读取当前输入桌面（%v）；请解锁，并关闭 UAC 等系统安全提示后重试", callErr)
 	}
 	defer closeDesktop.Call(inputDesktop)
-	return strings.EqualFold(userObjectName(inputDesktop), "Default")
+	if !strings.EqualFold(userObjectName(inputDesktop), "Default") {
+		return errors.New("当前输入桌面不是已登录用户的默认桌面；请回到解锁后的普通桌面")
+	}
+	return nil
 }
 
 func userObjectName(handle uintptr) string {
@@ -76,12 +93,25 @@ func userObjectName(handle uintptr) string {
 	return syscall.UTF16ToString(name[:])
 }
 
-func standardToken() bool {
+func checkStandardToken() error {
 	token := windows.GetCurrentProcessToken()
-	for _, kind := range []uint32{windows.TokenElevation, windows.TokenUIAccess} {
+	for _, item := range [...]struct {
+		kind    uint32
+		name    string
+		message string
+	}{
+		{windows.TokenElevation, "TokenElevation", "当前进程以管理员权限运行；请关闭该终端，用普通方式打开 PowerShell 或 CMD 后重试"},
+		{windows.TokenUIAccess, "TokenUIAccess", "当前进程具有 Windows UIAccess 权限；请改用从开始菜单直接打开的普通终端"},
+	} {
 		var value, size uint32
-		if err := windows.GetTokenInformation(token, kind, (*byte)(unsafe.Pointer(&value)), 4, &size); err != nil || size != 4 || value != 0 {
-			return false
+		if err := windows.GetTokenInformation(token, item.kind, (*byte)(unsafe.Pointer(&value)), 4, &size); err != nil {
+			return fmt.Errorf("无法读取 Windows 进程权限 %s：%w", item.name, err)
+		}
+		if size != 4 {
+			return fmt.Errorf("无法确认 Windows 进程权限 %s：返回数据长度异常", item.name)
+		}
+		if value != 0 {
+			return errors.New(item.message)
 		}
 	}
 	var integrity struct {
@@ -90,26 +120,41 @@ func standardToken() bool {
 	}
 	var size uint32
 	if err := windows.GetTokenInformation(token, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&integrity)), uint32(unsafe.Sizeof(integrity)), &size); err != nil {
-		return false
+		return fmt.Errorf("无法读取 Windows 进程完整性级别：%w", err)
 	}
 	const mediumIntegrity = 0x2000
 	sid := integrity.Label.Sid
-	return sid != nil && sid.SubAuthorityCount() == 1 && sid.SubAuthority(0) == mediumIntegrity
+	if sid == nil || sid.SubAuthorityCount() != 1 {
+		return errors.New("无法确认 Windows 进程的完整性级别")
+	}
+	if level := sid.SubAuthority(0); level != mediumIntegrity {
+		return fmt.Errorf("进程完整性级别为 0x%X，Host 需要普通用户级别 0x2000；请从普通终端启动", level)
+	}
+	return nil
 }
 
-func interactiveSession() bool {
+func checkInteractiveSession() error {
 	const currentSession, connectState, active = 0xffffffff, 8, 0
 	if wtsQuerySessionInformation.Find() != nil || wtsFreeMemory.Find() != nil {
-		return false
+		return errors.New("Windows 会话查询接口不可用，无法确认当前桌面是否处于活动状态")
 	}
 	var ptr *uint32
 	var size uint32
-	ok, _, _ := wtsQuerySessionInformation.Call(0, currentSession, connectState, uintptr(unsafe.Pointer(&ptr)), uintptr(unsafe.Pointer(&size)))
-	if ok == 0 || ptr == nil {
-		return false
+	ok, _, callErr := wtsQuerySessionInformation.Call(0, currentSession, connectState, uintptr(unsafe.Pointer(&ptr)), uintptr(unsafe.Pointer(&size)))
+	if ok == 0 {
+		return fmt.Errorf("无法查询 Windows 登录会话：%v", callErr)
+	}
+	if ptr == nil {
+		return errors.New("Windows 未返回登录会话状态")
 	}
 	defer wtsFreeMemory.Call(uintptr(unsafe.Pointer(ptr)))
-	return size >= 4 && *ptr == active
+	if size < 4 {
+		return errors.New("Windows 登录会话状态数据不完整")
+	}
+	if state := *ptr; state != active {
+		return fmt.Errorf("Windows 登录会话未处于活动状态（状态码 %d）；请登录并切换到该用户的桌面", state)
+	}
+	return nil
 }
 
 // Confirm shows a local modal prompt, with No selected by default. It refuses

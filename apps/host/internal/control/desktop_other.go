@@ -12,4 +12,6 @@ func Confirm(title, text string) bool { return false }
 
 func DesktopAvailable() bool { return false }
 
+func CheckDesktop() error { return errors.New("需要 Windows 交互式桌面") }
+
 func EmergencyPressed() bool { return false }
