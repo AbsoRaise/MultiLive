@@ -97,6 +97,60 @@ describe('rooms and signaling', () => {
     return { sessions, peers };
   }
 
+  it('only enables native joining on trusted deployments and requires a real invite', async () => {
+    const room = await create();
+    const attempt = (roomId: string, inviteToken: string) => app.inject({ method: 'POST', url: `/api/rooms/${roomId}/join`,
+      payload: { name: 'Windows', inviteToken, nativeHost: true } });
+    expect((await attempt(room.roomId, room.inviteToken)).statusCode).toBe(403);
+    await app.close();
+    await setup({ REMOTE_CONTROL: '1' });
+    const target = await create();
+    expect((await attempt(target.roomId, room.inviteToken)).statusCode).toBe(403);
+    const result = await attempt(target.roomId, target.inviteToken);
+    expect(result.statusCode).toBe(200);
+    const native = await authenticate(result.json());
+    expect(native.welcome.members.find(({ id }) => id === native.target.to)).toMatchObject({ nativeHost: true, shareId: null });
+  });
+
+  it('routes requests and results only for the current native capture and connection', async () => {
+    await app.close();
+    await setup({ REMOTE_CONTROL: '1' });
+    const room = await create();
+    const browser = await authenticate(room);
+    const joined = await app.inject({ method: 'POST', url: `/api/rooms/${room.roomId}/join`,
+      payload: { name: 'Windows', inviteToken: room.inviteToken, nativeHost: true } });
+    await browser.read('members');
+    const native = await authenticate(joined.json());
+    await browser.read('members');
+    native.send({ type: 'sharing', sharing: true });
+    const source = (await native.read('members')).members.find(({ id }) => id === native.target.to)!;
+    await browser.read('members');
+    const shareId = source.shareId!;
+    const sourceId = randomUUID();
+    native.socket.send(JSON.stringify({ type: 'control_state', shareId, sourceId, status: 'available' }));
+    expect((await browser.read('members')).members.find(({ id }) => id === source.id)?.remoteControl)
+      .toEqual({ sourceId, status: 'available' });
+    await native.read('members');
+
+    const requestId = randomUUID();
+    const request = { type: 'control_request', ...native.target, shareId, sourceId, requestId };
+    browser.socket.send(JSON.stringify({ ...request, sourceId: randomUUID() }));
+    expect(await browser.read('control_result')).toMatchObject({ requestId, status: 'unavailable' });
+    browser.socket.send(JSON.stringify({ ...request, requestId: randomUUID() }));
+    const pending = await native.read('control_request');
+    expect(pending).toMatchObject({ from: browser.target.to, fromConnectionId: browser.target.toConnectionId, shareId, sourceId });
+    native.socket.send(JSON.stringify({ type: 'control_result', ...browser.target, shareId, sourceId,
+      requestId: pending.requestId, status: 'denied' }));
+    expect(await browser.read('control_result')).toMatchObject({ from: source.id, requestId: pending.requestId, status: 'denied' });
+
+    const replacementSource = randomUUID();
+    native.socket.send(JSON.stringify({ type: 'control_state', shareId, sourceId: replacementSource, status: 'disabled' }));
+    await native.read('members');
+    await browser.read('members');
+    browser.socket.send(JSON.stringify(request));
+    expect(await browser.read('control_result')).toMatchObject({ requestId, status: 'unavailable' });
+  });
+
   it('validates HTTP requests and admits eight members including the host', async () => {
     const health = await app.inject('/api/health');
     expect(health.statusCode).toBe(200);

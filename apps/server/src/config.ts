@@ -37,6 +37,7 @@ export function readConfig(env: NodeJS.ProcessEnv, development: boolean) {
   return {
     host,
     port,
+    remoteControl: env.REMOTE_CONTROL === '1',
     allowsOrigin(origin: string, requestOrigin: string) {
       return allowedOrigins.has(origin) || (origins.length === 0 && origin === requestOrigin);
     },
@@ -54,4 +55,6 @@ export function readConfig(env: NodeJS.ProcessEnv, development: boolean) {
   };
 }
 
-export type ServerConfig = ReturnType<typeof readConfig>;
+export type ServerConfig = ReturnType<typeof readConfig> & {
+  isManagedHostOrigin?: (origin: string) => boolean;
+};

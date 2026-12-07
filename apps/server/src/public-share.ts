@@ -7,6 +7,7 @@ import { openPinggy } from './pinggy.ts';
 import { openTunl } from './tunl.ts';
 import type { PublicTunnel } from './ssh-tunnel.ts';
 import { scheduleTunnelReminders } from './tunnel-reminders.ts';
+import { remoteInvite, type ManagedHostRoom } from './remote-share.ts';
 import { probeFailureDetail, verifyPublicHealth, verifyPublicSignal } from './public-probe.ts';
 
 export type ShareProvider = 'pinggy' | 'tunl';
@@ -74,10 +75,11 @@ function waitForAbort(signal: AbortSignal) {
 
 export async function runPublicShare({ signal, ready, staticRoot, provider = 'tunl',
   providers = provider === 'tunl' ? [tunl, pinggy] : [pinggy],
-  stunUrls = defaultStun, turnUrls, turnSecret, warning, fallback, diagnostic,
+  stunUrls = defaultStun, turnUrls, turnSecret, warning, fallback, diagnostic, runHost,
   monitorMs = tunlMonitorIntervalMs, retryDelayMs = tunlRetryDelayMs }: {
   signal: AbortSignal;
-  ready: (origin: string, provider: ShareProvider) => void;
+  ready: (origin: string, provider: ShareProvider, invite?: string) => void;
+  runHost?: (room: ManagedHostRoom) => Promise<void>;
   staticRoot?: string;
   provider?: ShareProvider;
   providers?: readonly TunnelProvider[];
@@ -91,16 +93,22 @@ export async function runPublicShare({ signal, ready, staticRoot, provider = 'tu
   retryDelayMs?: number;
 }) {
   if (signal.aborted) return;
-  const config = readConfig({ STUN_URLS: stunUrls, TURN_URLS: turnUrls, TURN_SECRET: turnSecret }, false);
+  const config = readConfig({ STUN_URLS: stunUrls, TURN_URLS: turnUrls, TURN_SECRET: turnSecret,
+    REMOTE_CONTROL: runHost ? '1' : undefined }, false);
   const healthProof = randomBytes(16).toString('hex');
   // Never trust forwarded headers as the browser origin, or expose a pre-existing local server.
   let publicOrigin: string | undefined;
-  const { app, warnTunnelExpiration } = await buildServer({ ...config, allowsOrigin: (origin) => origin === publicOrigin }, staticRoot, healthProof);
+  let localOrigin: string | undefined;
+  const { app, warnTunnelExpiration, createNativeRoom } = await buildServer({
+    ...config, allowsOrigin: (origin) => origin === publicOrigin,
+    isManagedHostOrigin: runHost ? (origin) => origin === localOrigin : undefined,
+  }, staticRoot, healthProof);
   let tunnel: PublicTunnel | undefined;
   let stopReminders: (() => void) | undefined;
   try {
     if (signal.aborted) return;
-    await app.listen({ host: '127.0.0.1', port: 0 });
+    const listenOrigin = await app.listen({ host: '127.0.0.1', port: 0 });
+    localOrigin = listenOrigin;
     const address = app.server.address();
     if (!address || typeof address === 'string') throw new Error('没有取得本机房间服务端口。');
     const attempts = providers.flatMap((proxy) => Array.from(
@@ -146,20 +154,40 @@ export async function runPublicShare({ signal, ready, staticRoot, provider = 'tu
         }
         continue;
       }
-      ready(tunnel.origin, proxy.name);
+      const endRun = new AbortController();
+      const running = AbortSignal.any([signal, tunnel.signal, endRun.signal]);
+      running.throwIfAborted();
       if (tunnel.expiresAt !== undefined) {
         stopReminders = scheduleTunnelReminders(tunnel.expiresAt, (minutes) => {
           warnTunnelExpiration(minutes);
           warning?.(minutes);
         });
       }
-      const running = AbortSignal.any([signal, tunnel.signal]);
-      if (proxy.name === 'tunl') {
-        await monitorTunl(proxy, tunnel.origin, healthProof, running, monitorMs, diagnostic);
+      if (runHost) {
+        const session = createNativeRoom('本机 Windows');
+        if (!session) throw new Error('无法预留远控房间。');
+        const origin = tunnel.origin;
+        const invite = remoteInvite(origin, session);
+        const [hostResult, monitorResult] = await Promise.allSettled([
+          Promise.resolve().then(() => runHost({ signalOrigin: listenOrigin, publicOrigin: origin, session, signal: running, ready() {
+            if (!running.aborted) ready(origin, proxy.name, invite);
+          } })).finally(() => endRun.abort()),
+          (proxy.name === 'tunl' ? monitorTunl(proxy, origin, healthProof, running, monitorMs, diagnostic)
+            : waitForAbort(running)).catch((error: unknown) => { endRun.abort(); throw error; }),
+        ]);
+        if (signal.aborted) return;
+        tunnel.signal.throwIfAborted();
+        if (monitorResult.status === 'rejected') throw monitorResult.reason;
+        if (hostResult.status === 'rejected') throw hostResult.reason;
       } else {
-        await waitForAbort(running);
+        ready(tunnel.origin, proxy.name);
+        if (proxy.name === 'tunl') {
+          await monitorTunl(proxy, tunnel.origin, healthProof, running, monitorMs, diagnostic);
+        } else {
+          await waitForAbort(running);
+        }
+        if (!signal.aborted) tunnel.signal.throwIfAborted();
       }
-      if (!signal.aborted) tunnel.signal.throwIfAborted();
       return;
     }
   } finally {

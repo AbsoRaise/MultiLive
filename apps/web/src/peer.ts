@@ -35,8 +35,13 @@ export class Peer {
     private readonly signal: (signal: Signal) => boolean,
     notify: () => void,
     problem: () => void,
+    private readonly nativeInputChannel?: (channel: RTCDataChannel) => void,
   ) {
     this.pc = new RTCPeerConnection(configuration);
+    this.pc.ondatachannel = ({ channel }) => {
+      if (this.nativeInputChannel && !this.closed) this.nativeInputChannel(channel);
+      else channel.close();
+    };
     this.trace.record('已创建媒体连接');
     this.pc.onicecandidate = ({ candidate }) => {
       if (this.closed || !candidate) return;
@@ -90,8 +95,8 @@ export class Peer {
   }
 
   private async syncSenders(quality = this.quality) {
-    const current = quality === 'off' ? null : this.capture();
-    let configured = quality === 'off';
+    const current = quality === 'off' || this.nativeInputChannel ? null : this.capture();
+    let configured = quality === 'off' || Boolean(this.nativeInputChannel);
     for (const transceiver of this.pc.getTransceivers()) {
       const kind = transceiver.receiver.track.kind;
       const track = current?.getTracks().find((item) => item.kind === kind && item.readyState === 'live') ?? null;
@@ -126,7 +131,7 @@ export class Peer {
   syncAudio() { return this.enqueue(async () => {
     const sender = this.pc.getTransceivers().find(({ receiver }) => receiver.track.kind === 'audio')?.sender;
     if (!sender) return;
-    const track = this.quality === 'off' ? null : this.capture()?.getAudioTracks().find((entry) => entry.readyState === 'live') ?? null;
+    const track = this.quality === 'off' || this.nativeInputChannel ? null : this.capture()?.getAudioTracks().find((entry) => entry.readyState === 'live') ?? null;
     if (sender.track !== track) await sender.replaceTrack(track);
   }); }
 
@@ -181,7 +186,7 @@ export class Peer {
       this.trace.record(`已应用远端 ${type}`);
       for (const candidate of this.pendingIce.splice(0)) await this.applyCandidate(candidate);
       if (type === 'offer') {
-        for (const transceiver of this.pc.getTransceivers()) transceiver.direction = 'sendrecv';
+        for (const transceiver of this.pc.getTransceivers()) transceiver.direction = this.nativeInputChannel ? 'recvonly' : 'sendrecv';
         await this.syncSenders();
         await this.setLocalDescription('answer');
         this.sendDescription();
@@ -229,6 +234,7 @@ export class Peer {
     this.closed = true;
     this.pc.onconnectionstatechange = null;
     this.pc.onnegotiationneeded = null;
+    this.pc.ondatachannel = null;
     this.pc.onicecandidate = null;
     this.pc.onicecandidateerror = null;
     this.pc.onicegatheringstatechange = null;

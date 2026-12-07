@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { CSSProperties, SyntheticEvent } from 'react';
+import type { CSSProperties, RefObject, SyntheticEvent } from 'react';
+import { RemoteControlButton, RemoteControlOverlay } from './RemoteControl';
 import type { ChatMessage } from '@multi-live/protocol';
 import { Avatar, Icon } from '../../components/ui';
 import { LoadingMascot } from '../../components/LoadingMascot';
@@ -21,11 +22,13 @@ export type ShareView = {
   remote?: RemoteShare;
 };
 
-function StreamVideo({ stream, active, testId, onPlayback, onAspectRatio }: {
+function StreamVideo({ stream, active, testId, onPlayback, onAspectRatio, videoRef }: {
   stream: MediaStream; active: boolean; testId: string; onPlayback?: (event: PlaybackEvent, code?: number) => void;
   onAspectRatio?: (ratio: number) => void;
+  videoRef?: RefObject<HTMLVideoElement | null>;
 }) {
-  const video = useRef<HTMLVideoElement>(null);
+  const localVideo = useRef<HTMLVideoElement>(null);
+  const video = videoRef ?? localVideo;
   useEffect(() => {
     const element = video.current;
     if (!element) return;
@@ -59,6 +62,7 @@ export function remoteShareView(share: RemoteShare): ShareView {
   let detail = '动态缩略';
   if (diagnostic.connection.state !== 'connected') detail = mediaConnectionStatus(diagnostic.connection);
   else if (diagnostic.videoStatus) detail = diagnostic.videoStatus;
+  else if (share.member.nativeHost && active) detail = 'Windows 主屏 · 固定画质';
   else if (share.rejected) detail = '未能切换 · 保持当前画面';
   else if (limited && share.wanted === 'hd' && share.applied !== 'hd' && share.applied !== 'hd-low') detail = '暂缓高清 · 继续播放缩略图';
   else if (share.pending && !limited && share.wanted === 'hd') detail = '正在升至高清';
@@ -77,6 +81,7 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
 }) {
   const [aspectRatio, setAspectRatio] = useState<number>();
   const panel = useRef<HTMLElement>(null);
+  const video = useRef<HTMLVideoElement>(null);
   const { member, remote, active, stream } = view;
   const rotateHint = useFullscreenOrientation(fullscreenActive, active && (aspectRatio ?? 0) > 1);
   const pinned = remote?.wanted === 'hd';
@@ -101,7 +106,8 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
   return <section className={`player${pinned ? ' player-pinned' : ''}`} style={dimensions} aria-label={view.label} data-share-id={view.id} ref={panel}>
     <div className="player-media">
       <StreamVideo stream={stream} active={active} testId={remote ? 'remote-video' : 'local-video'}
-        onAspectRatio={setAspectRatio} onPlayback={remote ? reportPlayback : undefined}/>
+        onAspectRatio={setAspectRatio} onPlayback={remote ? reportPlayback : undefined} videoRef={video}/>
+      {room && remote?.controlPhase === 'active' && <RemoteControlOverlay share={remote} room={room} video={video}/>}
       {chatOverlay && <DanmakuLayer chat={chatOverlay} preferences={danmaku}/>}
       {active ? <span className="live-badge"><i/>{remote ? '正在共享' : '本地预览'}</span>
         : loading ? <div className="player-placeholder is-loading" role="status"><LoadingMascot/><span>{view.detail}</span></div>
@@ -114,7 +120,8 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
       <Avatar member={member}/>
       <div className="player-caption"><strong title={view.label}>{view.label}</strong><span>{view.detail}</span></div>
       <div className="player-actions">
-        {remote && <button type="button" className={`quality-button${pinned ? ' quality-on' : ''}`} aria-label={`画质 ${member.name}：${pinned ? '高清' : '流畅'}`} title={fullscreenActive ? '全屏时优先请求高清' : pinned ? '切换到流畅' : '切换到高清'} disabled={fullscreenActive} onClick={() => room?.setQuality(member.id, pinned ? 'preview' : 'hd')}>{pinned ? '高清' : '流畅'}</button>}
+        {room && remote && <RemoteControlButton share={remote} room={room}/>}
+        {remote && !remote.member.nativeHost && <button type="button" className={`quality-button${pinned ? ' quality-on' : ''}`} aria-label={`画质 ${member.name}：${pinned ? '高清' : '流畅'}`} title={fullscreenActive ? '全屏时优先请求高清' : pinned ? '切换到流畅' : '切换到高清'} disabled={fullscreenActive} onClick={() => room?.setQuality(member.id, pinned ? 'preview' : 'hd')}>{pinned ? '高清' : '流畅'}</button>}
         {onEnableAudio && <button type="button" className="quality-button" onClick={onEnableAudio}><Icon name="volume" size={15}/>启用声音</button>}
         {(active || fullscreenActive) && <button type="button" className="icon-button player-icon" aria-label={fullscreenActive ? '退出全屏' : '全屏'} title={fullscreenActive ? '退出全屏' : '全屏'} onClick={() => void fullscreen()}><Icon name="fullscreen" size={16}/></button>}
         {remote?.member.shareTier === 'overflow' && <button type="button" className="icon-button player-icon" aria-label="停止观看" title="停止观看超额画面" onClick={() => room?.setQuality(member.id, 'off')}><Icon name="close" size={16}/></button>}

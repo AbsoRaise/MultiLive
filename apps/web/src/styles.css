@@ -104,6 +104,10 @@ button.room-id:hover { background: #edf3ff; border-color: #b9cdf7; }
   }
 }
 .screen-media { position: absolute; width: 100%; height: 100%; inset: 0; object-fit: contain; }
+.remote-control-surface { position: absolute; inset: 0; z-index: 2; box-shadow: inset 0 0 0 2px #f3ac51; cursor: crosshair; outline: none; touch-action: none; }
+.remote-control-hint { position: absolute; bottom: 9px; left: 50%; transform: translateX(-50%); border-radius: 5px; padding: 5px 9px; color: white; background: #302218e8; font-size: 11px; white-space: nowrap; pointer-events: none; }
+.remote-control-status { color: var(--muted); font-size: 11px; white-space: nowrap; }
+.quality-button.remote-control-stop { background: #fff2dd; color: #824812; border-color: #f0c590; }
 .danmaku-layer { position: absolute; inset: 0; overflow: hidden; pointer-events: none; opacity: var(--danmaku-opacity); }
 .danmaku-flight {
   position: absolute; left: 0; width: 100%;

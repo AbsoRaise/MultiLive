@@ -7,3 +7,4 @@ playwright-report/
 test-results/
 coverage/
 tests/turn/.loss-active
+/apps/host/bin/

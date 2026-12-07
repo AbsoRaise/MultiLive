@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
-const { share, launch } = vi.hoisted(() => ({ share: vi.fn(), launch: vi.fn() }));
+const { share, launch, resolveHost } = vi.hoisted(() => ({ share: vi.fn(), launch: vi.fn(), resolveHost: vi.fn() }));
 vi.mock('./public-share.ts', () => ({ runPublicShare: share }));
+vi.mock('./remote-share.ts', async (importOriginal) => ({ ...await importOriginal<typeof import('./remote-share.ts')>(), resolveHost }));
 vi.mock('node:child_process', () => ({ spawn: launch }));
 vi.mock('node:fs', () => ({ statSync: () => ({ isFile: () => true }) }));
 
@@ -16,6 +17,7 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   launch.mockReturnValue({ on: vi.fn(), unref: vi.fn() });
+  resolveHost.mockReset().mockReturnValue('fake-host.exe');
   share.mockImplementation(async ({ ready }: { ready: (origin: string, provider: string) => void }) => ready(origin, 'pinggy'));
 });
 
@@ -26,10 +28,32 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it.each([false, true])('uses the default tunnel with no provider option, no-open: %s', async (noOpen) => {
-  process.argv = ['node', 'share-cli.ts', ...(noOpen ? ['--no-open'] : [])];
+it('starts a managed Host by default and prints the ready room invitation without opening it', async () => {
+  const invite = `${origin}/#invite=room.token`;
+  share.mockImplementation(async ({ ready }) => ready(origin, 'pinggy', invite));
+  process.argv = ['node', 'share-cli.ts'];
   await import('./share-cli.ts');
+  expect(resolveHost).toHaveBeenCalledOnce();
+  expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: 'tunl', runHost: expect.any(Function) }));
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`远控房间邀请：${invite}`));
+  expect(launch).not.toHaveBeenCalled();
+});
+
+it('reports a missing Host before opening a tunnel', async () => {
+  resolveHost.mockImplementation(() => { throw new Error('未找到 Windows Host'); });
+  process.argv = ['node', 'share-cli.ts'];
+  await import('./share-cli.ts');
+  expect(process.exitCode).toBe(1);
+  expect(console.error).toHaveBeenCalledWith(expect.stringContaining('未找到 Windows Host'));
+  expect(share).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('only opens a browser for view-only mode, no-open: %s', async (noOpen) => {
+  process.argv = ['node', 'share-cli.ts', '--view-only', ...(noOpen ? ['--no-open'] : [])];
+  await import('./share-cli.ts');
+  expect(resolveHost).not.toHaveBeenCalled();
   expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ signal: expect.any(AbortSignal) }));
+  expect(share.mock.calls[0][0].runHost).toBeUndefined();
   expect(share.mock.calls[0][0]).not.toHaveProperty('providers');
   expect(share.mock.calls[0][0].provider).toBe('tunl');
   expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`临时公网入口：${origin}`));
@@ -63,7 +87,7 @@ it('allows Pinggy directly and prints its expiration reminder', async () => {
   share.mockImplementation(async ({ warning }: { warning: (minutes: number) => void }) => warning(5));
   process.argv = ['node', 'share-cli.ts', '--provider', 'pinggy', '--no-open'];
   await import('./share-cli.ts');
-  expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: 'pinggy' }));
+  expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: 'pinggy', runHost: expect.any(Function) }));
   expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Pinggy'));
   expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('约 5 分钟'));
   expect(launch).not.toHaveBeenCalled();

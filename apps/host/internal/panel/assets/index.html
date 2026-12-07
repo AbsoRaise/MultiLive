@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MultiLive · 本机远程协助</title>
+  <link rel="stylesheet" href="./panel.css">
+  <script type="module" src="./panel.js"></script>
+</head>
+<body>
+  <main>
+    <header><strong class="brand">MultiLive</strong><span class="scope">仅本机</span></header>
+    <section class="card" aria-labelledby="title">
+      <p class="eyebrow">远程协助</p>
+      <h1 id="title">本机共享管理</h1>
+      <p class="summary">在这里查看主屏共享状态，随时收回键鼠控制权。</p>
+      <div class="status" id="status" role="status">
+        <strong id="status-title">等待连接本机 Host</strong>
+        <span id="status-detail">连接后会在这里显示当前控制者。</span>
+      </div>
+      <div class="actions">
+        <button id="stop-control" class="primary" type="button" disabled>停止控制</button>
+        <button id="stop-sharing" type="button" disabled>停止共享</button>
+      </div>
+      <p class="hint">停止控制不会结束屏幕共享。也可按 <kbd>Ctrl</kbd> + <kbd>Alt</kbd> + <kbd>F10</kbd> 紧急停止控制。</p>
+    </section>
+    <p class="footer">请保持此页打开。关闭页面或连接中断时，Host 会自动撤销当前控制。</p>
+  </main>
+</body>
+</html>

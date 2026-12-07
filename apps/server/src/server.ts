@@ -5,7 +5,7 @@ import Fastify from 'fastify';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { RawData, WebSocket } from 'ws';
 import { CHAT_HISTORY_LIMIT, clientMessage, createBody, joinBody } from '@multi-live/protocol';
-import type { ChatMessage, IceServer, Member, Quality, QualityReason, ServerMessage, Session, ShareTier } from '@multi-live/protocol';
+import type { ChatMessage, IceServer, Member, Quality, QualityReason, RemoteControl, ServerMessage, Session, ShareTier } from '@multi-live/protocol';
 import type { ServerConfig } from '#config';
 
 const MAX_ROOMS = 256;
@@ -21,11 +21,15 @@ const RECONNECT_TIMEOUT_MS = 15_000;
 const MESSAGE_WINDOW_MS = 10_000;
 const MAX_MESSAGES_PER_WINDOW = 120;
 const CHAT_INTERVAL_MS = 750;
+const CONTROL_REQUEST_TTL_MS = 30_000;
+const CONTROL_REQUEST_INTERVAL_MS = 2_000;
 
 type Share = {
   id: string;
   tier: ShareTier;
   order: number;
+  remoteControl?: RemoteControl;
+  controlRequests?: Map<string, { id: string; connectionId: string; expires: number }>;
   subscriptions: Map<string, {
     requestId: number;
     response?: { quality: Quality | null; reason?: QualityReason };
@@ -40,6 +44,9 @@ type RoomMember = {
   connection?: { id: string; socket: WebSocket };
   expiry?: NodeJS.Timeout;
   lastChatAt?: number;
+  lastControlAt?: number;
+  nativeHost?: true;
+  managedHostOnly?: boolean;
 };
 
 type Room = {
@@ -83,6 +90,8 @@ function membersOf(room: Room): Member[] {
     shareTier: member.share?.tier ?? null,
     shareOrder: member.share?.order ?? null,
     connectionId: member.connection?.id ?? null,
+    ...(member.nativeHost && { nativeHost: true as const }),
+    ...(member.share?.remoteControl && { remoteControl: member.share.remoteControl }),
   }));
 }
 
@@ -115,6 +124,7 @@ function clearMemberActivity(room: Room, member: RoomMember) {
   stopSharing(room, member);
   for (const publisher of room.members.values()) {
     publisher.share?.subscriptions.delete(member.id);
+    publisher.share?.controlRequests?.delete(member.id);
   }
 }
 
@@ -162,12 +172,14 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     member.expiry = setTimeout(() => removeMember(room, member), duration).unref();
   }
 
-  function addMember(room: Room, name: string): Session {
+  function addMember(room: Room, name: string, nativeHost?: true, managedHostOnly = false): Session {
     const member: RoomMember = {
       id: randomUUID(),
       name,
       sessionToken: randomBytes(32).toString('base64url'),
       share: null,
+      nativeHost,
+      managedHostOnly,
     };
     room.members.set(member.id, member);
     reserveMember(room, member, JOIN_TIMEOUT_MS);
@@ -199,11 +211,8 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     return { ok: true };
   });
 
-  app.post('/api/rooms', postOptions, async (request, reply) => {
-    const parsed = createBody.safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ message: 'Invalid room creation request.' });
-    if (rooms.size >= MAX_ROOMS) return reply.code(503).send({ message: 'Too many active rooms.' });
-
+  function createRoom(name: string, nativeHost?: true, managedHostOnly = false) {
+    if (rooms.size >= MAX_ROOMS) return;
     const room: Room = {
       id: randomUUID(),
       inviteToken: randomBytes(32).toString('base64url'),
@@ -213,7 +222,14 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
       members: new Map(),
     };
     rooms.set(room.id, room);
-    const session = { ...addMember(room, parsed.data.name), inviteToken: room.inviteToken };
+    return { ...addMember(room, name, nativeHost, managedHostOnly), inviteToken: room.inviteToken };
+  }
+
+  app.post('/api/rooms', postOptions, async (request, reply) => {
+    const parsed = createBody.safeParse(request.body);
+    if (!parsed.success) return reply.code(400).send({ message: 'Invalid room creation request.' });
+    const session = createRoom(parsed.data.name);
+    if (!session) return reply.code(503).send({ message: 'Too many active rooms.' });
     return reply.code(201).header('Cache-Control', 'no-store').send(session);
   });
 
@@ -225,20 +241,28 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     if (!matchesToken(parsed.data.inviteToken, room.inviteToken)) {
       return reply.code(403).send({ message: 'Invalid invitation.' });
     }
+    if (parsed.data.nativeHost && !config.remoteControl) {
+      return reply.code(403).send({ message: 'Native remote control is disabled on this server.' });
+    }
     if (room.members.size >= MAX_MEMBERS) return reply.code(409).send({ message: 'Room is full.' });
-    const session = addMember(room, parsed.data.name);
+    const session = addMember(room, parsed.data.name, parsed.data.nativeHost);
     return reply.code(200).header('Cache-Control', 'no-store').send(session);
   });
 
   app.get('/api/signal', {
     websocket: true,
     async onRequest(request, reply) {
-      if (!allowedOrigin(request)) return reply.code(403).send({ message: 'Origin is not allowed.' });
+      if (!allowedOrigin(request) && !config.isManagedHostOrigin?.(request.headers.origin ?? '')) {
+        return reply.code(403).send({ message: 'Origin is not allowed.' });
+      }
       if (app.websocketServer.clients.size >= MAX_WEBSOCKETS) {
         return reply.code(503).send({ message: 'Too many signaling connections.' });
       }
     },
-  }, (socket) => {
+  }, (socket, request) => {
+    // An SSH tunnel also connects from loopback. Only a reserved Host session
+    // may use this Origin, and it still has to prove its session token.
+    const managedHostOrigin = config.isManagedHostOrigin?.(request.headers.origin ?? '') === true;
     socket.on('error', () => socket.terminate());
     if (app.websocketServer.clients.size > MAX_WEBSOCKETS) {
       socket.terminate();
@@ -295,7 +319,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
         const room = rooms.get(message.roomId);
         const member = room && Array.from(room.members.values()).find((entry) =>
           matchesToken(message.sessionToken, entry.sessionToken));
-        if (!room || !member) {
+        if (!room || !member || Boolean(member.managedHostOnly) !== managedHostOrigin) {
           reject('invalid_session', 'Invalid room session.');
           return;
         }
@@ -347,6 +371,57 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
             stopSharing(room, member);
           }
           broadcastMembers(room);
+          break;
+        }
+        case 'control_state': {
+          const share = member.share;
+          if (!config.remoteControl || !member.nativeHost || !share || share.id !== message.shareId) break;
+          const { sourceId, status } = message;
+          if (share.remoteControl?.sourceId !== sourceId || status === 'disabled') share.controlRequests?.clear();
+          if (share.remoteControl?.sourceId === sourceId && share.remoteControl.status === status) break;
+          share.remoteControl = { sourceId, status };
+          broadcastMembers(room);
+          break;
+        }
+        case 'control_request':
+        case 'control_cancel':
+        case 'control_result': {
+          if (!config.remoteControl) break;
+          const { type, shareId, sourceId, requestId } = message;
+          const range = { shareId, sourceId, requestId };
+          const target = room.members.get(message.to);
+          const dest = target?.connection;
+          const source = { from: member.id, fromConnectionId: connection.id };
+          const share = type === 'control_result' ? member.share : target?.share;
+          const host = type === 'control_result' ? member : target;
+          const valid = target && target !== member && dest?.id === message.toConnectionId && dest.socket.readyState === dest.socket.OPEN &&
+            share?.id === shareId && share.remoteControl?.sourceId === sourceId && host?.nativeHost;
+          if (!valid || !share || !dest || !target) {
+            if (type === 'control_request') send(socket, { type: 'control_result', ...range, from: message.to,
+              fromConnectionId: message.toConnectionId, status: 'unavailable' });
+            break;
+          }
+          const requests = share.controlRequests ??= new Map();
+          if (type === 'control_request') {
+            const previous = requests.get(member.id);
+            if (share.remoteControl?.status !== 'available' || (previous && now < previous.expires) ||
+                (member.lastControlAt !== undefined && now - member.lastControlAt < CONTROL_REQUEST_INTERVAL_MS)) {
+              send(socket, { type: 'control_result', ...range, from: target.id, fromConnectionId: dest.id, status: 'unavailable' });
+              break;
+            }
+            member.lastControlAt = now;
+            requests.set(member.id, { id: requestId, connectionId: connection.id, expires: now + CONTROL_REQUEST_TTL_MS });
+            send(dest.socket, { type, ...source, ...range });
+          } else if (type === 'control_cancel') {
+            const previous = requests.get(member.id);
+            if (previous?.id === requestId && previous.connectionId === connection.id) requests.delete(member.id);
+            send(dest.socket, { type, ...source, ...range });
+          } else {
+            const pending = requests.get(target.id);
+            if (message.status !== 'ended' && (pending?.id !== requestId || pending.connectionId !== dest.id || now >= pending.expires)) break;
+            if (pending?.id === requestId) requests.delete(target.id);
+            send(dest.socket, { type, ...source, ...range, status: message.status });
+          }
           break;
         }
         case 'signal':
@@ -409,5 +484,8 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
   });
 
   if (staticRoot) await app.register(fastifyStatic, { root: staticRoot });
-  return { app, warnTunnelExpiration };
+  return { app, warnTunnelExpiration, createNativeRoom(name: string) {
+    const parsed = createBody.safeParse({ name });
+    return config.remoteControl && parsed.success ? createRoom(parsed.data.name, true, config.isManagedHostOrigin !== undefined) : undefined;
+  } };
 }

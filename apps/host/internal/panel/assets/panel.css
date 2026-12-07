@@ -1,0 +1,25 @@
+:root { color-scheme: light; font: 15px/1.55 system-ui, "Microsoft YaHei", sans-serif; color: #172845; background: #f2f6fc; }
+* { box-sizing: border-box; }
+body { margin: 0; padding: clamp(20px, 6vw, 72px) 16px; }
+main { max-width: 560px; margin: 0 auto; }
+header { display: flex; align-items: center; gap: 10px; padding: 0 2px 16px; }
+.brand { font-size: 20px; letter-spacing: -.04em; }
+.scope, kbd { border: 1px solid #d8e3f2; background: #fff; padding: 1px 6px; border-radius: 5px; }
+.scope, .eyebrow { color: #2954aa; font-size: 12px; font-weight: 700; }
+.card { border: 1px solid #d8e3f2; border-radius: 16px; padding: clamp(18px, 5vw, 32px); background: #fff; box-shadow: 0 10px 30px #2c467013; }
+.eyebrow, h1 { margin: 0; }
+h1 { font-size: clamp(24px, 6vw, 32px); letter-spacing: -.025em; }
+.summary, .hint, .footer { color: #4a5c75; }
+.summary { margin: 7px 0 24px; }
+.status { display: grid; gap: 3px; min-height: 76px; padding: 12px 15px; border: 1px solid #dbe6f7; border-radius: 9px; background: #f1f6ff; overflow-wrap: anywhere; }
+.status.active { color: #783a15; background: #fff3e6; border-color: #f1cb9f; }
+.status span, .hint, .footer { font-size: 13px; }
+.actions { display: flex; flex-wrap: wrap; gap: 9px; margin-top: 16px; }
+button { min-height: 40px; border-radius: 7px; padding: 7px 15px; border: 1px solid #d1dded; color: #28426b; background: #fff; cursor: pointer; font: inherit; font-weight: 650; }
+button:not(:disabled):hover { background: #edf3fc; }
+button.primary:not(:disabled) { background: #a13e21; color: #fff; border-color: #a13e21; }
+button.primary:not(:disabled):hover { background: #833018; }
+button:disabled { opacity: .48; cursor: default; }
+button:focus-visible { outline: 2px solid #355acd; outline-offset: 2px; }
+.hint { margin: 16px 0 0; }
+.footer { margin: 12px 2px; }

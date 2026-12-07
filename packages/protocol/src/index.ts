@@ -4,7 +4,7 @@ const id = z.string().uuid();
 const token = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const name = z.string().trim().min(1).max(32);
 export const createBody = z.object({ name });
-export const joinBody = z.object({ name, inviteToken: token });
+export const joinBody = z.object({ name, inviteToken: token, nativeHost: z.literal(true).optional() });
 
 const description = z.object({ type: z.enum(['offer', 'answer']), sdp: z.string().min(1).max(96_000) });
 const candidate = z.object({
@@ -22,6 +22,14 @@ const quality = z.enum(['off', 'preview-low', 'preview', 'hd-low', 'hd']);
 const qualityReason = z.enum(['pressure', 'budget', 'unsupported']);
 const target = { to: id, toConnectionId: id };
 const subscription = { ...target, shareId: id, requestId: z.int().positive() };
+const controlRange = { shareId: id, sourceId: id, requestId: id };
+const controlStatus = z.enum(['disabled', 'available', 'busy']);
+const controlResult = z.enum(['allowed', 'denied', 'ended', 'unavailable']);
+export const REMOTE_INPUT_CHANNEL = 'multilive-input-v1';
+export type ControlRange = z.infer<z.ZodObject<typeof controlRange>>;
+export type ControlStatus = z.infer<typeof controlStatus>;
+export type ControlResult = z.infer<typeof controlResult>;
+export type RemoteControl = { sourceId: string; status: ControlStatus };
 
 export const CHAT_TEXT_LIMIT = 500;
 export const CHAT_HISTORY_LIMIT = 50;
@@ -34,6 +42,10 @@ export const clientMessage = z.discriminatedUnion('type', [
   z.object({ type: z.literal('sharing'), sharing: z.boolean(), confirmedOverflow: z.boolean().optional() }),
   z.object({ type: z.literal('subscribe'), ...subscription, quality }),
   z.object({ type: z.literal('subscription'), ...subscription, quality: quality.nullable(), reason: qualityReason.optional() }),
+  z.object({ type: z.literal('control_state'), shareId: id, sourceId: id, status: controlStatus }),
+  z.object({ type: z.literal('control_request'), ...target, ...controlRange }),
+  z.object({ type: z.literal('control_cancel'), ...target, ...controlRange }),
+  z.object({ type: z.literal('control_result'), ...target, ...controlRange, status: controlResult.exclude(['unavailable']) }),
   z.object({ type: z.literal('leave') }),
 ]);
 
@@ -43,7 +55,7 @@ export type QualityReason = z.infer<typeof qualityReason>;
 export type ShareTier = 'standard' | 'overflow';
 export type Signal = z.infer<typeof signal>;
 export type Session = { roomId: string; memberId: string; sessionToken: string; inviteToken?: string };
-export type Member = { id: string; name: string; online: boolean; sharing: boolean; shareId: string | null; shareTier: ShareTier | null; shareOrder: number | null; connectionId: string | null };
+export type Member = { id: string; name: string; online: boolean; sharing: boolean; shareId: string | null; shareTier: ShareTier | null; shareOrder: number | null; connectionId: string | null; nativeHost?: true; remoteControl?: RemoteControl };
 export type IceServer = { urls: string | string[]; username?: string; credential?: string };
 type Source = { from: string; fromConnectionId: string };
 type Subscription = Source & { shareId: string; requestId: number };
@@ -54,6 +66,9 @@ export type ServerMessage =
   | { type: 'chat'; message: ChatMessage }
   | { type: 'chat_error'; message: string }
   | { type: 'members'; version: number; members: Member[] }
+  | ({ type: 'control_request' } & Source & ControlRange)
+  | ({ type: 'control_cancel' } & Source & ControlRange)
+  | ({ type: 'control_result'; status: ControlResult } & Source & ControlRange)
   | ({ type: 'signal'; signal: Signal } & Source)
   | ({ type: 'subscribe'; quality: Quality } & Subscription)
   | ({ type: 'subscription'; quality: Quality | null; reason?: QualityReason } & Subscription)
