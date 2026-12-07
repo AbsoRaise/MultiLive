@@ -40,7 +40,7 @@ async function main() {
       provider,
       diagnostic(message) { console.log(message); },
       fallback(_from, _to, error) {
-        console.warn(`tunl.online 启动未通过：${error.message} 正在尝试 Pinggy 免费隧道。`);
+        console.warn(`tunl.online 启动尝试均未通过：${error.message} 正在尝试 Pinggy 免费隧道。`);
       },
       staticRoot: fileURLToPath(webDist),
       stunUrls: process.env.STUN_URLS?.trim() || undefined,

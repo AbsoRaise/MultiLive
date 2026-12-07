@@ -22,6 +22,8 @@ const pinggy: TunnelProvider = { name: 'pinggy', open: openPinggy, verifyHealth:
 const tunl: TunnelProvider = { name: 'tunl', open: openTunl, verifyHealth: verifyPublicHealth, verifySignal: verifyPublicSignal };
 const defaultStun = 'stun:stun.l.google.com:19302,stun:stun1.l.google.com:19302';
 const tunlMonitorIntervalMs = 30_000;
+const tunlRetries = 3;
+const tunlRetryDelayMs = 1_000;
 
 class ShareProbeFailure extends Error {
   readonly phase: 'HTTPS' | 'WSS';
@@ -72,7 +74,8 @@ function waitForAbort(signal: AbortSignal) {
 
 export async function runPublicShare({ signal, ready, staticRoot, provider = 'tunl',
   providers = provider === 'tunl' ? [tunl, pinggy] : [pinggy],
-  stunUrls = defaultStun, turnUrls, turnSecret, warning, fallback, diagnostic, monitorMs = tunlMonitorIntervalMs }: {
+  stunUrls = defaultStun, turnUrls, turnSecret, warning, fallback, diagnostic,
+  monitorMs = tunlMonitorIntervalMs, retryDelayMs = tunlRetryDelayMs }: {
   signal: AbortSignal;
   ready: (origin: string, provider: ShareProvider) => void;
   staticRoot?: string;
@@ -85,6 +88,7 @@ export async function runPublicShare({ signal, ready, staticRoot, provider = 'tu
   fallback?: (from: ShareProvider, to: ShareProvider, reason: Error) => void;
   diagnostic?: (message: string) => void;
   monitorMs?: number;
+  retryDelayMs?: number;
 }) {
   if (signal.aborted) return;
   const config = readConfig({ STUN_URLS: stunUrls, TURN_URLS: turnUrls, TURN_SECRET: turnSecret }, false);
@@ -99,7 +103,10 @@ export async function runPublicShare({ signal, ready, staticRoot, provider = 'tu
     await app.listen({ host: '127.0.0.1', port: 0 });
     const address = app.server.address();
     if (!address || typeof address === 'string') throw new Error('没有取得本机房间服务端口。');
-    for (const [index, proxy] of providers.entries()) {
+    const attempts = providers.flatMap((proxy) => Array.from(
+      { length: proxy.name === 'tunl' ? tunlRetries + 1 : 1 }, (_, retry) => ({ proxy, retry }),
+    ));
+    for (const [index, { proxy }] of attempts.entries()) {
       if (signal.aborted) return;
       const seconds = proxy.name === 'tunl' ? 25 : 60;
       const deadline = AbortSignal.timeout(seconds * 1_000);
@@ -126,12 +133,17 @@ export async function runPublicShare({ signal, ready, staticRoot, provider = 'tu
           : phase === 'signal' ? new Error(`HTTPS 已验证，但公网 WSS 信令未通过${probeFailureDetail(reason)}。`, { cause: reason })
           : deadline.aborted ? new Error(`启动超时（${seconds} 秒）：未获得 ${label} 临时地址。`, { cause: reason })
           : reason instanceof Error ? reason : new Error(`${label} 启动失败。`, { cause: reason });
-        const next = providers[index + 1];
+        const next = attempts[index + 1];
         if (!next) throw reported;
         await tunnel?.stop();
         tunnel = undefined;
         if (signal.aborted) return;
-        fallback?.(proxy.name, next.name, reported);
+        if (next.retry > 0) {
+          diagnostic?.(`${label} 启动未通过：${reported.message} 将进行第 ${next.retry}/${tunlRetries} 次重试。`);
+          await delay(retryDelayMs, undefined, { signal }).catch((error: unknown) => { if (!signal.aborted) throw error; });
+        } else {
+          fallback?.(proxy.name, next.proxy.name, reported);
+        }
         continue;
       }
       ready(tunnel.origin, proxy.name);

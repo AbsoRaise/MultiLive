@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { CSSProperties, SyntheticEvent } from 'react';
+import type { ChatMessage } from '@multi-live/protocol';
 import { Avatar, Icon } from '../../components/ui';
 import { LoadingMascot } from '../../components/LoadingMascot';
 import { mediaConnectionStatus, shouldShowVideoLoader } from '../../connection-diagnostics';
 import type { PlaybackEvent } from '../../connection-diagnostics';
 import type { RemoteShare, Room } from '../../room';
+import { DanmakuLayer } from './DanmakuLayer';
+import type { DanmakuPreferences } from './danmaku-preferences';
 import { TunnelExpiryNotice } from './TunnelExpiryNotice';
+import { useFullscreenOrientation } from './use-fullscreen-orientation';
 
 export type ShareView = {
   id: string;
@@ -64,14 +68,17 @@ export function remoteShareView(share: RemoteShare): ShareView {
   return { id: share.shareId, member: share.member, label: share.member.name, detail, stream: share.stream, active, remote: share };
 }
 
-export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenActive, onEnableAudio, tunnelMinutes }: {
+export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenActive, onEnableAudio, tunnelMinutes, chatOverlay, danmaku }: {
   view: ShareView; room: Room | null; onNotice: (message: string) => void;
   onDiagnostics: (memberId: string) => void; fullscreenActive: boolean; onEnableAudio?: () => void;
   tunnelMinutes?: number;
+  chatOverlay?: readonly ChatMessage[];
+  danmaku: DanmakuPreferences;
 }) {
   const [aspectRatio, setAspectRatio] = useState<number>();
   const panel = useRef<HTMLElement>(null);
   const { member, remote, active, stream } = view;
+  const rotateHint = useFullscreenOrientation(fullscreenActive, active && (aspectRatio ?? 0) > 1);
   const pinned = remote?.wanted === 'hd';
   const hd = active && (remote?.applied === 'hd' || remote?.applied === 'hd-low');
   const dimensions = active && aspectRatio ? { '--frame-ratio': aspectRatio } as CSSProperties : undefined;
@@ -95,11 +102,13 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
     <div className="player-media">
       <StreamVideo stream={stream} active={active} testId={remote ? 'remote-video' : 'local-video'}
         onAspectRatio={setAspectRatio} onPlayback={remote ? reportPlayback : undefined}/>
+      {chatOverlay && <DanmakuLayer chat={chatOverlay} preferences={danmaku}/>}
       {active ? <span className="live-badge"><i/>{remote ? '正在共享' : '本地预览'}</span>
         : loading ? <div className="player-placeholder is-loading" role="status"><LoadingMascot/><span>{view.detail}</span></div>
           : <div className="player-placeholder"><Icon name="monitor" size={25}/></div>}
       {hd && <span className="hd-mark">HD</span>}
     </div>
+    {rotateHint && <p className="fullscreen-rotate-hint">如需横屏，请关闭系统方向锁定后转动设备。</p>}
     {fullscreenActive && <TunnelExpiryNotice minutes={tunnelMinutes}/>}
     <div className="player-bar">
       <Avatar member={member}/>

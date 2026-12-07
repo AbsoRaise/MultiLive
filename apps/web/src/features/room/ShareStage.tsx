@@ -1,14 +1,18 @@
 import { useEffect, useState } from 'react';
+import type { ChatMessage } from '@multi-live/protocol';
 import { Icon } from '../../components/ui';
 import type { RemoteShare, Room } from '../../room';
 import { remoteShareView, SharePlayer, ShareThumbnail } from './SharePlayer';
 import type { ShareView } from './SharePlayer';
 import { captureLabel, STANDARD_SHARES } from './use-room';
 import { useSharePlayback } from './use-share-playback';
+import type { DanmakuPreferences } from './danmaku-preferences';
 
-export function ShareStage({ room, shares, self, local, shareCount, overflowCount, alone, onNotice, onDiagnostics, playbackVolume, tunnelMinutes }: {
+export function ShareStage({ room, shares, chat, danmaku, self, local, shareCount, overflowCount, alone, onNotice, onDiagnostics, playbackVolume, tunnelMinutes }: {
   room: Room | null;
   shares: RemoteShare[];
+  chat?: readonly ChatMessage[];
+  danmaku: DanmakuPreferences;
   self: { id: string; name: string; shareId?: string | null };
   local: MediaStream | null;
   shareCount: number;
@@ -37,10 +41,9 @@ export function ShareStage({ room, shares, self, local, shareCount, overflowCoun
   if (local) visible.push({ id: self.shareId ?? self.id, member: self, label: '我的预览', detail: captureLabel(local), stream: local, active: true });
   const focused = visible.find((view) => view.id === selected) ?? pinned[0] ?? visible[0];
   const players: ShareView[] = layout === 'grid' ? visible : focused ? [focused, ...pinned.filter((view) => view !== focused)] : [];
-  const audible = fullscreen ? players.find((view) => view.id === fullscreen) : layout === 'focus' ? focused : undefined;
-  const audioTrack = audible?.remote && audible.active && audible.remote.diagnostic.connection.state === 'connected'
-    ? audible.stream.getAudioTracks().find((track) => track.readyState === 'live' && !track.muted)
-    : undefined;
+  const viewing = fullscreen ? players.find((view) => view.id === fullscreen) : layout === 'focus' ? focused : undefined;
+  const watching = viewing?.remote && viewing.active && viewing.remote.diagnostic.connection.state === 'connected' ? viewing : undefined;
+  const audioTrack = watching?.stream.getAudioTracks().find((track) => track.readyState === 'live' && !track.muted);
   const { audio, needsPlaybackPermission, play } = useSharePlayback(audioTrack, playbackVolume);
 
   return <section className="stage" aria-label="观看区">
@@ -55,7 +58,8 @@ export function ShareStage({ room, shares, self, local, shareCount, overflowCoun
     {players.length > 0 ? <div className={`players${players.length > 1 ? ' players-multi' : ''}`}>
       {players.map((view) => <SharePlayer key={view.id} view={view} room={room} onNotice={onNotice}
         onDiagnostics={onDiagnostics} fullscreenActive={fullscreen === view.id} tunnelMinutes={tunnelMinutes}
-        onEnableAudio={needsPlaybackPermission && audible?.id === view.id ? play : undefined}/>)}
+        chatOverlay={danmaku.enabled && watching?.id === view.id ? chat : undefined} danmaku={danmaku}
+        onEnableAudio={needsPlaybackPermission && watching?.id === view.id ? play : undefined}/>)}
     </div> : <div className="stage-empty"><span className="modal-icon"><Icon name="monitor" size={25}/></span><strong>{alone ? '等待对方加入' : '还没有人开始共享'}</strong><p>共享屏幕，或等待其他成员开始共享。</p></div>}
     <section className="preview-section" aria-label="缩略画面">
       <div className="preview-heading">

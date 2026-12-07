@@ -1,7 +1,10 @@
-import { useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { Session } from '@multi-live/protocol';
 import { Avatar, Brand, Icon, Modal } from '../components/ui';
 import { ConnectionDiagnostics } from '../features/room/ConnectionDiagnostics';
+import { DanmakuSettings } from '../features/room/DanmakuSettings';
+import { readDanmakuPreferences, saveDanmakuPreferences } from '../features/room/danmaku-preferences';
+import type { DanmakuPreferences } from '../features/room/danmaku-preferences';
 import { InviteDialog } from '../features/room/InviteDialog';
 import { ShareStage } from '../features/room/ShareStage';
 import { RoomSidebar } from '../features/room/RoomSidebar';
@@ -32,12 +35,30 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
   const [playbackVolume, setPlaybackVolume] = useState(100);
   const [diagnostics, setDiagnostics] = useState<{ memberId?: string } | null>(null);
   const [tab, setTab] = useState<SidebarTab>('chat');
+  const [danmaku, setDanmaku] = useState(readDanmakuPreferences);
+  const [danmakuOpen, setDanmakuOpen] = useState(false);
   const sidebar = useRef<HTMLElement>(null);
+  const dock = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const element = dock.current;
+    const page = element?.parentElement;
+    if (!element || !page) return;
+    const fitChatAboveDock = () => page.style.setProperty('--room-dock-height', `${element.offsetHeight}px`);
+    fitChatAboveDock();
+    const observer = new ResizeObserver(fitChatAboveDock);
+    observer.observe(element, { box: 'border-box' });
+    return () => observer.disconnect();
+  }, []);
   const self = members.find((member) => member.id === session.memberId) ?? { id: session.memberId, name: '你', shareId: null };
   const overflowCount = members.filter((member) => member.shareTier === 'overflow').length;
   const link = inviteLink(session);
   const code = session.roomId.slice(0, 8).toUpperCase();
   const tunnelMinutes = state.online ? state.tunnelMinutes : undefined;
+
+  function updateDanmaku(preferences: DanmakuPreferences) {
+    setDanmaku(preferences);
+    saveDanmakuPreferences(preferences);
+  }
 
   async function copyInvite() {
     if (!link) return;
@@ -82,7 +103,7 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
         {notice && <p>{notice}<button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setNotice('')}><Icon name="close" size={15}/></button></p>}
       </div>
       <div className="workspace">
-        <ShareStage room={connection} shares={state.shares} self={self} local={local} shareCount={shareCount}
+        <ShareStage room={connection} shares={state.shares} chat={state.online ? state.chat : undefined} danmaku={danmaku} self={self} local={local} shareCount={shareCount}
           overflowCount={overflowCount} alone={members.length < 2} onNotice={setNotice}
           onDiagnostics={(memberId) => setDiagnostics({ memberId })} playbackVolume={playbackVolume} tunnelMinutes={tunnelMinutes}/>
         <RoomSidebar panelRef={sidebar} tab={tab} onTab={setTab} members={members} selfId={session.memberId}
@@ -90,7 +111,7 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
       </div>
     </main>
 
-    <footer className="control-dock">
+    <footer className="control-dock" ref={dock}>
       <div className="dock-row" role="group" aria-label="房间操作">
         <span className="dock-room">房间号 <strong>{code}</strong></span>
         <div className="dock-group">
@@ -101,6 +122,7 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
           {local && <button type="button" className="button danger" disabled={busy} onClick={() => void stopCapture()}><Icon name="stop" size={16}/>停止共享</button>}
         </div>
         <div className="dock-group dock-end">
+          <button type="button" className="button" aria-haspopup="dialog" onClick={() => setDanmakuOpen(true)}><Icon name="sliders" size={17}/>弹幕设置</button>
           <button type="button" className="button dock-accent" aria-haspopup="dialog" onClick={() => setDiagnostics({})}><Icon name="route" size={17}/>连接详情</button>
           <button type="button" className="button leave-button" onClick={() => { leave(); onLeave(); }}><Icon name="leave" size={17}/><span>离开房间</span></button>
         </div>
@@ -126,6 +148,7 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
 
     {inviteOpen && link && <InviteDialog link={link} initialQr={inviteOpen === 'qr'} onClose={() => setInviteOpen(null)}/>}
     {diagnostics && <ConnectionDiagnostics state={state} focusMember={diagnostics.memberId} onClose={() => setDiagnostics(null)}/>}
+    {danmakuOpen && <DanmakuSettings preferences={danmaku} onChange={updateDanmaku} onClose={() => setDanmakuOpen(false)}/>}
     {confirmOverflow && <Modal title={`当前已有 ${STANDARD_SHARES} 路标准共享`} icon="alert" onClose={cancelOverflow}>
       <p>继续后不保证共享质量。其他成员可按需观看。连接或设备负载偏高时，优先保护已在播放的画面。</p>
       <div className="modal-actions">

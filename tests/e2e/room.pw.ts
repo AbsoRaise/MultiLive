@@ -91,7 +91,7 @@ async function expectRelayPair(page: Page) {
   }), { timeout: 15_000 }).toEqual({ local: 'relay', remote: 'relay', carriesTraffic: true });
 }
 
-test('plays only the focused share and releases the microphone when sharing stops', async ({ browser, baseURL }) => {
+test('keeps audio and chat overlays on the focused share and releases the microphone on stop', async ({ browser, baseURL }) => {
   test.skip(relay, 'The audio focus behaviour is independent of the ICE path.');
   const contexts = await Promise.all([browser.newContext(), browser.newContext(), browser.newContext()]);
   const [host, guest, watcher] = await Promise.all(contexts.map((context) => context.newPage()));
@@ -109,6 +109,20 @@ test('plays only the focused share and releases the microphone when sharing stop
       await page.getByLabel('昵称').fill(index === 0 ? '共享乙' : '观众');
       await page.getByRole('button', { name: '加入房间' }).click();
     }
+    const watcherChat = watcher.getByRole('list', { name: '聊天记录' });
+    const overlay = watcher.locator('.danmaku-layer');
+    let nextChatAt = 0;
+    async function sendMessage(text: string) {
+      await host.getByRole('textbox', { name: '聊天消息' }).fill(text);
+      // The server accepts one message per member every 750 ms.
+      const remaining = nextChatAt - performance.now();
+      if (remaining > 0) await new Promise((resolve) => setTimeout(resolve, Math.ceil(remaining)));
+      await host.getByRole('button', { name: '发送消息' }).click();
+      await expect(watcherChat.getByText(text, { exact: true })).toBeAttached();
+      nextChatAt = performance.now() + 750;
+    }
+    await sendMessage('历史消息只留在聊天');
+    await expect(overlay).toHaveCount(0);
     await Promise.all([host, guest].map((page) => page.getByRole('button', { name: '共享屏幕' }).click()));
     await expect(guest.getByRole('button', { name: '麦克风', exact: true })).toHaveAttribute('aria-pressed', 'false');
     await guest.getByRole('button', { name: '麦克风', exact: true }).click();
@@ -126,10 +140,47 @@ test('plays only the focused share and releases the microphone when sharing stop
         return Boolean(actual && actual === expected && element.muted);
       })).toBe(true);
     }
+    const hostPlayer = watcher.getByRole('region', { name: '共享甲', exact: true });
+    const guestPlayer = watcher.getByRole('region', { name: '共享乙', exact: true });
     await watcher.getByRole('button', { name: '查看 共享甲' }).click();
     await playsSelected('共享甲');
+    await expect(overlay).toHaveCount(1);
+    await expect(overlay).toBeEmpty();
+    await sendMessage('<b>甲的主画面弹幕</b>');
+    await expect(hostPlayer.locator('.danmaku-layer')).toContainText('<b>甲的主画面弹幕</b>');
+    await expect(overlay.locator('b')).toHaveCount(0);
+    await expect(overlay).toHaveCSS('pointer-events', 'none');
+    const firstFlight = overlay.locator('.danmaku-flight');
+    await expect(firstFlight).toHaveCSS('animation-duration', '12s');
+
+    const settingsButton = watcher.getByRole('button', { name: '弹幕设置' });
+    const settings = watcher.getByRole('dialog', { name: '弹幕设置' });
+    await settingsButton.click();
+    await settings.getByRole('slider', { name: '弹幕字号' }).fill('24');
+    await settings.getByRole('slider', { name: '弹幕速度' }).fill('150');
+    await settings.getByRole('slider', { name: '弹幕不透明度' }).fill('55');
+    await expect(firstFlight).toHaveCSS('animation-duration', '12s');
+    await expect(overlay).toHaveCSS('font-size', '24px');
+    await expect(overlay).toHaveCSS('opacity', '0.55');
+    await settings.getByRole('button', { name: '完成' }).click();
+
     await watcher.getByRole('button', { name: '查看 共享乙' }).click();
     await playsSelected('共享乙');
+    await expect(overlay).toBeEmpty();
+    await sendMessage('乙的主画面弹幕');
+    await expect(guestPlayer.locator('.danmaku-layer')).toContainText('乙的主画面弹幕');
+    await expect(overlay).toHaveCount(1);
+    await expect(overlay.locator('.danmaku-flight')).toHaveCSS('animation-duration', '8s');
+    await settingsButton.click();
+    await settings.getByRole('checkbox', { name: '显示弹幕' }).uncheck();
+    await expect(overlay).toHaveCount(0);
+    await settings.getByRole('button', { name: '恢复默认' }).click();
+    await expect(settings.getByRole('checkbox', { name: '显示弹幕' })).toBeChecked();
+    await expect(settings.getByRole('slider', { name: '弹幕字号' })).toHaveValue('16');
+    await expect(settings.getByRole('slider', { name: '弹幕速度' })).toHaveValue('100');
+    await expect(settings.getByRole('slider', { name: '弹幕不透明度' })).toHaveValue('90');
+    await settings.getByRole('button', { name: '完成' }).click();
+    await expect(overlay).toBeEmpty();
     const portrait = watcher.getByRole('region', { name: '共享乙', exact: true }).getByTestId('remote-video');
     await expect.poll(() => portrait.evaluate((video: HTMLVideoElement) => {
       if (!video.videoHeight || video.videoWidth >= video.videoHeight) return Infinity;
@@ -139,14 +190,80 @@ test('plays only the focused share and releases the microphone when sharing stop
     await expect.poll(() => audio.evaluate((element: HTMLAudioElement) => element.volume)).toBe(0.4);
     await watcher.getByRole('button', { name: '网格布局' }).click();
     await expect.poll(() => audio.evaluate((element: HTMLAudioElement) => element.srcObject)).toBeNull();
-    const hostPlayer = watcher.getByRole('region', { name: '共享甲', exact: true });
+    await expect(overlay).toHaveCount(0);
+    await sendMessage('网格消息只留在聊天');
+    await expect(overlay).toHaveCount(0);
     await hostPlayer.getByRole('button', { name: '全屏', exact: true }).click();
     await playsSelected('共享甲');
+    await expect(overlay).toHaveCount(1);
+    await expect(overlay).toBeEmpty();
+    await sendMessage('全屏弹幕');
+    await expect(hostPlayer.locator('.danmaku-layer')).toContainText('全屏弹幕');
+    const flight = overlay.locator('.danmaku-flight');
+    await expect(flight).toHaveCSS('animation-name', 'danmaku-scroll');
+    await flight.evaluate(async (element) => {
+      const [animation] = element.getAnimations();
+      animation.finish();
+      await animation.finished;
+    });
+    await expect(overlay).toBeEmpty();
+    await watcher.emulateMedia({ reducedMotion: 'reduce' });
+    await sendMessage('减少动态效果时保留聊天');
+    await expect(overlay).toBeHidden();
     await hostPlayer.getByRole('button', { name: '退出全屏', exact: true }).click();
+    await expect(overlay).toHaveCount(0);
     await expect.poll(() => audio.evaluate((element: HTMLAudioElement) => element.srcObject)).toBeNull();
     await guest.getByRole('button', { name: '停止共享' }).click();
     await expect.poll(() => guest.evaluate(() => (window as unknown as TestWindow).testMicrophone?.readyState)).toBe('ended');
   } finally { await Promise.all(contexts.map((ctx) => ctx.close())); }
+});
+
+test.describe('mobile fullscreen orientation', () => {
+  test.use({ isMobile: true, hasTouch: true, viewport: { width: 390, height: 844 } });
+
+  for (const scenario of ['landscape', 'portrait', 'denied', 'unsupported'] as const) {
+    test(`handles ${scenario} video orientation in fullscreen`, async ({ page, context }) => {
+      test.skip(relay, 'Orientation is independent of the ICE path.');
+      await installTestCapture(context, '#186e69', false, scenario === 'portrait' ? { screen: false, portrait: true } : undefined);
+      await context.addInitScript((scenario) => {
+        const orientation = screen.orientation;
+        Object.defineProperties(orientation, {
+          lock: { value: scenario === 'unsupported' ? undefined : async (type: string) => {
+            document.documentElement.dataset.orientationLock = document.fullscreenElement?.classList.contains('player') ? type : 'before-fullscreen';
+            if (scenario === 'denied') throw new DOMException('Denied', 'NotSupportedError');
+          } },
+          unlock: { value: () => { document.documentElement.dataset.orientationUnlocked = 'true'; } },
+        });
+      }, scenario);
+      await page.goto('/');
+      await page.getByLabel('昵称').fill('旋转测试');
+      await page.getByRole('button', { name: '创建房间' }).click();
+      await page.getByRole('button', { name: '共享屏幕' }).click();
+      const player = page.getByRole('region', { name: '我的预览' });
+      const root = page.locator('html');
+      const hint = player.getByText('如需横屏，请关闭系统方向锁定后转动设备。');
+      await playing(player.getByTestId('local-video'), scenario === 'portrait' ? 360 : 640);
+      await player.getByRole('button', { name: '全屏', exact: true }).click();
+      await expect(player.getByRole('button', { name: '退出全屏', exact: true })).toBeVisible();
+      if (scenario === 'landscape' || scenario === 'denied') {
+        await expect(root).toHaveAttribute('data-orientation-lock', 'landscape');
+      } else {
+        await expect(root).not.toHaveAttribute('data-orientation-lock', /.+/);
+      }
+      if (scenario === 'denied' || scenario === 'unsupported') {
+        await expect(hint).toBeVisible();
+        await page.setViewportSize({ width: 844, height: 390 });
+        await expect(hint).toBeHidden();
+      } else {
+        await expect(hint).toBeHidden();
+      }
+      // Simulate exiting fullscreen from the browser instead of the player button.
+      await page.evaluate(() => document.exitFullscreen());
+      await expect(player.getByRole('button', { name: '全屏', exact: true })).toBeVisible();
+      if (scenario === 'landscape') await expect(root).toHaveAttribute('data-orientation-unlocked', 'true');
+      await expect(hint).toBeHidden();
+    });
+  }
 });
 
 test('shows Pinggy expiry without interrupting playback or controls', async ({ page, context, browser }) => {

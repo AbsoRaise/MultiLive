@@ -72,13 +72,61 @@ describe('public share', () => {
     return { local, ready, published, completion, stop, proxy, control, failure, warning };
   }
 
-  it('tries tunl.online by default before falling back to Pinggy', async () => {
+  it('retries tunl.online three times by default before falling back to Pinggy once', async () => {
     const fallback = vi.fn();
-    await expect(runPublicShare({ signal: new AbortController().signal, ready: vi.fn(), fallback })).rejects.toThrow('Pinggy test unavailable');
-    expect(openers.tunl).toHaveBeenCalledOnce();
+    const diagnostic = vi.fn();
+    await expect(runPublicShare({ signal: new AbortController().signal, ready: vi.fn(), fallback, diagnostic, retryDelayMs: 0 }))
+      .rejects.toThrow('Pinggy test unavailable');
+    expect(openers.tunl).toHaveBeenCalledTimes(4);
     expect(openers.pinggy).toHaveBeenCalledOnce();
-    expect(openers.tunl.mock.invocationCallOrder[0]).toBeLessThan(openers.pinggy.mock.invocationCallOrder[0]);
+    expect(openers.tunl.mock.invocationCallOrder[3]).toBeLessThan(openers.pinggy.mock.invocationCallOrder[0]);
+    expect(diagnostic.mock.calls.flat()).toEqual([1, 2, 3].map((n) => expect.stringContaining(`第 ${n}/3 次重试`)));
     expect(fallback).toHaveBeenCalledExactlyOnceWith('tunl', 'pinggy', expect.any(Error));
+  });
+
+  it('publishes tunl.online on the first successful retry without trying Pinggy', async () => {
+    const control = new AbortController();
+    aborts.push(control);
+    const origin = 'https://retry-room.tunl.online';
+    const stop = vi.fn(async () => undefined);
+    const open = vi.fn(async () => ({ origin, signal: new AbortController().signal, stop }));
+    const verifySignal = vi.fn(async () => undefined).mockRejectedValueOnce(new Error('probe failure'));
+    const primary = { name: 'tunl' as const, open, verifyHealth: vi.fn(async () => undefined), verifySignal };
+    const secondOpen = vi.fn();
+    const fallback = vi.fn();
+    const ready = vi.fn(() => {
+      expect(stop).toHaveBeenCalledOnce();
+      expect(verifySignal).toHaveBeenCalledTimes(2);
+      control.abort();
+    });
+    await runPublicShare({ signal: control.signal, ready, retryDelayMs: 0, fallback,
+      providers: [primary, { ...primary, name: 'pinggy', open: secondOpen }] });
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(ready).toHaveBeenCalledExactlyOnceWith(origin, 'tunl');
+    expect(fallback).not.toHaveBeenCalled();
+    expect(secondOpen).not.toHaveBeenCalled();
+  });
+
+  it('cancels during the retry delay without opening another tunnel', async () => {
+    const control = new AbortController();
+    aborts.push(control);
+    const stop = vi.fn(async () => undefined);
+    const open = vi.fn(async () => ({ origin: 'https://retry-room.tunl.online', signal: new AbortController().signal, stop }));
+    const primary = { name: 'tunl' as const, open, verifyHealth: vi.fn(async () => { throw new Error('probe failure'); }),
+      verifySignal: vi.fn(async () => undefined) };
+    const secondOpen = vi.fn();
+    const waiting = deferred<void>();
+    const ready = vi.fn();
+    const completion = runPublicShare({ signal: control.signal, ready, diagnostic: () => waiting.resolve(),
+      providers: [primary, { ...primary, name: 'pinggy', open: secondOpen }] });
+    void completion.catch(waiting.resolve);
+    await waiting.promise;
+    control.abort();
+    await completion;
+    expect(open).toHaveBeenCalledOnce();
+    expect(stop).toHaveBeenCalledOnce();
+    expect(ready).not.toHaveBeenCalled();
+    expect(secondOpen).not.toHaveBeenCalled();
   });
 
   it.each(['address', 'health', 'signal'] as const)('cleans up a failed tunl.online %s attempt before trying Pinggy', async (stage) => {
@@ -103,7 +151,7 @@ describe('public share', () => {
       open: vi.fn(async (port: number) => {
         expect(ready).not.toHaveBeenCalled();
         expect(port).toBe(primary.open.mock.calls[0][0]);
-        if (stage !== 'address') expect(stop).toHaveBeenCalledOnce();
+        if (stage !== 'address') expect(stop).toHaveBeenCalledTimes(4);
         const res = await fetch(`http://127.0.0.1:${port}/api/rooms`, { method: 'POST',
           body: JSON.stringify({ name: 'Host' }), headers: { origin: primaryOrigin, 'content-type': 'application/json' } });
         expect(res.status).toBe(403);
@@ -112,7 +160,8 @@ describe('public share', () => {
       verifyHealth: vi.fn(async () => undefined),
       verifySignal: vi.fn(async () => undefined),
     };
-    await runPublicShare({ signal: control.signal, ready, providers: [primary, secondary], fallback });
+    await runPublicShare({ signal: control.signal, ready, providers: [primary, secondary], fallback, retryDelayMs: 0 });
+    expect(primary.open).toHaveBeenCalledTimes(4);
     expect(fallback).toHaveBeenCalledExactlyOnceWith('tunl', 'pinggy', expect.any(Error));
     expect(ready).toHaveBeenCalledExactlyOnceWith(publicOrigin, 'pinggy');
   });
