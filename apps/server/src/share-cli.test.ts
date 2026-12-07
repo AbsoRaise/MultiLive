@@ -16,7 +16,7 @@ beforeEach(() => {
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
   vi.spyOn(console, 'warn').mockImplementation(() => undefined);
   launch.mockReturnValue({ on: vi.fn(), unref: vi.fn() });
-  share.mockImplementation(async ({ ready }: { ready: (origin: string) => void }) => ready(origin));
+  share.mockImplementation(async ({ ready }: { ready: (origin: string, provider: string) => void }) => ready(origin, 'pinggy'));
 });
 
 afterEach(() => {
@@ -30,9 +30,22 @@ it.each([false, true])('uses the default tunnel with no provider option, no-open
   process.argv = ['node', 'share-cli.ts', ...(noOpen ? ['--no-open'] : [])];
   await import('./share-cli.ts');
   expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ signal: expect.any(AbortSignal) }));
-  expect(share.mock.calls[0][0]).not.toHaveProperty('proxy');
+  expect(share.mock.calls[0][0]).not.toHaveProperty('providers');
+  expect(share.mock.calls[0][0].provider).toBe('tunl');
   expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`临时公网入口：${origin}`));
   expect(launch).toHaveBeenCalledTimes(noOpen ? 0 : 1);
+});
+
+it('opts into tunl.online and reports the provider that passed the probes', async () => {
+  const trialOrigin = 'https://example.tunl.online';
+  share.mockImplementation(async ({ ready }) => ready(trialOrigin, 'tunl'));
+  process.argv = ['node', 'share-cli.ts', '--provider', 'tunl', '--no-open'];
+  await import('./share-cli.ts');
+  expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: 'tunl', fallback: expect.any(Function) }));
+  expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('请勿用于敏感房间'));
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`临时公网入口：${trialOrigin}`));
+  expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('60 分钟'));
+  expect(launch).not.toHaveBeenCalled();
 });
 
 it('passes the configured TURN URLs and secret to temporary sharing', async () => {
@@ -46,10 +59,11 @@ it('passes the configured TURN URLs and secret to temporary sharing', async () =
   }));
 });
 
-it('prints the tunnel expiration reminder without automatically opening a browser', async () => {
+it('allows Pinggy directly and prints its expiration reminder', async () => {
   share.mockImplementation(async ({ warning }: { warning: (minutes: number) => void }) => warning(5));
-  process.argv = ['node', 'share-cli.ts', '--no-open'];
+  process.argv = ['node', 'share-cli.ts', '--provider', 'pinggy', '--no-open'];
   await import('./share-cli.ts');
+  expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: 'pinggy' }));
   expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Pinggy'));
   expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('约 5 分钟'));
   expect(launch).not.toHaveBeenCalled();

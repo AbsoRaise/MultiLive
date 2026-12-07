@@ -6,6 +6,13 @@ import type { Session } from '@multi-live/protocol';
 import { runPublicShare } from './public-share.ts';
 import { verifyPublicHealth, verifySignalUpgrade } from './public-probe.ts';
 
+const openers = vi.hoisted(() => ({
+  tunl: vi.fn(async () => { throw new Error('tunl test unavailable'); }),
+  pinggy: vi.fn(async () => { throw new Error('Pinggy test unavailable'); }),
+}));
+vi.mock('./tunl.ts', () => ({ openTunl: openers.tunl }));
+vi.mock('./pinggy.ts', () => ({ openPinggy: openers.pinggy }));
+
 const publicOrigin = 'https://test-room-123.run.pinggy-free.link';
 const turnUrls = 'turn:turn.example.org:3478, turns:turn.example.org:5349';
 const turnSecret = 'test-only-turn-secret';
@@ -58,12 +65,141 @@ describe('public share', () => {
     const warning = vi.fn();
     ready.mockImplementationOnce(published.resolve);
     const completion = runPublicShare({
-      signal: control.signal, ready, proxy, warning, stunUrls: 'stun:stun.example.org:3478',
+      signal: control.signal, ready, providers: [{ name: 'pinggy', ...proxy }], warning, stunUrls: 'stun:stun.example.org:3478',
       turnUrls: options.turnUrls, turnSecret: options.turnSecret,
     });
     void completion.catch(() => undefined);
     return { local, ready, published, completion, stop, proxy, control, failure, warning };
   }
+
+  it('tries tunl.online by default before falling back to Pinggy', async () => {
+    const fallback = vi.fn();
+    await expect(runPublicShare({ signal: new AbortController().signal, ready: vi.fn(), fallback })).rejects.toThrow('Pinggy test unavailable');
+    expect(openers.tunl).toHaveBeenCalledOnce();
+    expect(openers.pinggy).toHaveBeenCalledOnce();
+    expect(openers.tunl.mock.invocationCallOrder[0]).toBeLessThan(openers.pinggy.mock.invocationCallOrder[0]);
+    expect(fallback).toHaveBeenCalledExactlyOnceWith('tunl', 'pinggy', expect.any(Error));
+  });
+
+  it.each(['address', 'health', 'signal'] as const)('cleans up a failed tunl.online %s attempt before trying Pinggy', async (stage) => {
+    const control = new AbortController();
+    aborts.push(control);
+    const primaryOrigin = 'https://test-room.tunl.online';
+    const ready = vi.fn(() => control.abort());
+    const stop = vi.fn(async () => undefined);
+    const fallback = vi.fn();
+    const failure = () => { throw new Error('test failure'); };
+    const primary = {
+      name: 'tunl' as const,
+      open: vi.fn(async (_port: number) => {
+        if (stage === 'address') failure();
+        return { origin: primaryOrigin, signal: new AbortController().signal, stop };
+      }),
+      verifyHealth: vi.fn(async () => { if (stage === 'health') failure(); }),
+      verifySignal: vi.fn(async () => { if (stage === 'signal') failure(); }),
+    };
+    const secondary = {
+      name: 'pinggy' as const,
+      open: vi.fn(async (port: number) => {
+        expect(ready).not.toHaveBeenCalled();
+        expect(port).toBe(primary.open.mock.calls[0][0]);
+        if (stage !== 'address') expect(stop).toHaveBeenCalledOnce();
+        const res = await fetch(`http://127.0.0.1:${port}/api/rooms`, { method: 'POST',
+          body: JSON.stringify({ name: 'Host' }), headers: { origin: primaryOrigin, 'content-type': 'application/json' } });
+        expect(res.status).toBe(403);
+        return { origin: publicOrigin, signal: new AbortController().signal, stop: vi.fn(async () => undefined) };
+      }),
+      verifyHealth: vi.fn(async () => undefined),
+      verifySignal: vi.fn(async () => undefined),
+    };
+    await runPublicShare({ signal: control.signal, ready, providers: [primary, secondary], fallback });
+    expect(fallback).toHaveBeenCalledExactlyOnceWith('tunl', 'pinggy', expect.any(Error));
+    expect(ready).toHaveBeenCalledExactlyOnceWith(publicOrigin, 'pinggy');
+  });
+
+  it('does not use Pinggy if the already published tunl.online tunnel disconnects', async () => {
+    const control = new AbortController();
+    aborts.push(control);
+    const tunnelFailure = new AbortController();
+    const firstOrigin = 'https://test-room.tunl.online';
+    const expectedError = new Error('test disconnect');
+    const warning = vi.fn();
+    const fallback = vi.fn();
+    const secondOpen = vi.fn();
+    const primary = {
+      name: 'tunl' as const,
+      open: vi.fn(async () => ({ origin: firstOrigin, signal: tunnelFailure.signal, stop: vi.fn(async () => undefined) })),
+      verifyHealth: vi.fn(async () => undefined),
+      verifySignal: vi.fn(async () => undefined),
+    };
+    const ready = vi.fn(() => {
+      expect(primary.verifyHealth).toHaveBeenCalledOnce();
+      expect(primary.verifySignal).toHaveBeenCalledOnce();
+      tunnelFailure.abort(expectedError);
+    });
+    await expect(runPublicShare({ signal: control.signal, ready, warning, fallback,
+      providers: [primary, { ...primary, name: 'pinggy', open: secondOpen }] })).rejects.toBe(expectedError);
+    expect(ready).toHaveBeenCalledExactlyOnceWith(firstOrigin, 'tunl');
+    expect(warning).not.toHaveBeenCalled();
+    expect(fallback).not.toHaveBeenCalled();
+    expect(secondOpen).not.toHaveBeenCalled();
+  });
+
+  it('cancels the tunl initial probe without publishing or trying Pinggy', async () => {
+    const control = new AbortController();
+    aborts.push(control);
+    const ready = vi.fn();
+    const stop = vi.fn(async () => undefined);
+    const secondOpen = vi.fn();
+    const primary = {
+      name: 'tunl' as const,
+      open: vi.fn(async () => ({ origin: 'https://test-room.tunl.online', signal: new AbortController().signal, stop })),
+      verifyHealth: vi.fn(async () => { control.abort(); }),
+      verifySignal: vi.fn(async () => undefined),
+    };
+    await runPublicShare({ signal: control.signal, ready,
+      providers: [primary, { ...primary, name: 'pinggy', open: secondOpen }] });
+    expect(primary.verifySignal).not.toHaveBeenCalled();
+    expect(primary.verifyHealth).toHaveBeenCalledOnce();
+    expect(ready).not.toHaveBeenCalled();
+    expect(secondOpen).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledOnce();
+  });
+
+  it('reports public WSS outage and recovery without closing or switching the published tunnel', async () => {
+    const control = new AbortController();
+    aborts.push(control);
+    const ready = vi.fn();
+    const stop = vi.fn(async () => undefined);
+    const fallback = vi.fn();
+    let checks = 0;
+    let postPublishChecks = 0;
+    const origin = 'https://test-room.tunl.online';
+    const diagnostic = vi.fn((message: string) => {
+      if (message.includes('已恢复')) {
+        expect(stop).not.toHaveBeenCalled();
+        control.abort();
+      }
+    });
+    const primary = {
+      name: 'tunl' as const,
+      open: vi.fn(async () => ({ origin, signal: new AbortController().signal, stop })),
+      verifyHealth: vi.fn(async () => undefined),
+      verifySignal: vi.fn(async () => {
+        checks++;
+        if (ready.mock.calls.length && ++postPublishChecks <= 2) throw new Error('private-probe-output');
+      }),
+    };
+    await runPublicShare({ signal: control.signal, ready, providers: [primary], diagnostic, fallback, monitorMs: 1 });
+    expect(checks).toBe(4);
+    expect(ready).toHaveBeenCalledExactlyOnceWith(origin, 'tunl');
+    const messages = diagnostic.mock.calls.flat();
+    expect(messages.filter((message) => message.includes('SSH 尚未报告退出'))).toEqual([expect.stringMatching(/WSS/)]);
+    expect(messages.filter((message) => message.includes('已恢复'))).toHaveLength(1);
+    expect(messages.join(' ')).not.toContain('private-probe-output');
+    expect(fallback).not.toHaveBeenCalled();
+    expect(stop).toHaveBeenCalledOnce();
+  });
 
   it.each([false, true])('verifies HTTPS and WSS before publishing with optional TURN: %s', async (withTurn) => {
     const checking = deferred<void>();

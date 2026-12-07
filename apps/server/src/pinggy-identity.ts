@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 
 const execute = promisify(execFile);
 
-async function resolveOpenSsh() {
+export async function resolveOpenSsh() {
   const windows = process.platform === 'win32';
   const suffix = windows ? '.exe' : '';
   const root = process.env.SystemRoot;
