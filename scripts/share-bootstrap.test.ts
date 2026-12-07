@@ -129,7 +129,7 @@ const tool = { id: 'tool', version: '1', url: 'https://example.test/tool.zip', h
   sha256: createHash('sha256').update(payload).digest('hex'), maxBytes: 50, files: ['bin/tool.exe'] };
 function installer() {
   return {
-    fetch: vi.fn(async () => new Response(payload)),
+    fetch: vi.fn<typeof fetch>(async () => new Response(payload)),
     extract: vi.fn(async (_archive: string, dest: string) => {
       await mkdir(join(dest, 'bin'), { recursive: true });
       await writeFile(join(dest, 'bin', 'tool.exe'), 'verified');
@@ -161,6 +161,64 @@ it('reinstalls a tool if a required cached file was removed or the tool no longe
   expect(await verify(repairedAgain)).toBe(true);
   expect(await installTool(tool, cache, signal(), { ...ops, verify })).toBe(repairedAgain);
   expect(ops.fetch).toHaveBeenCalledTimes(3);
+});
+
+const alternate = { ...tool, fallback: { url: 'https://alternate.test/tool.zip', hosts: ['alternate.test'] } };
+
+it('uses the verified fallback when the first download fails to connect', async () => {
+  const cache = await temp();
+  const ops = installer();
+  ops.fetch.mockRejectedValueOnce(new TypeError('fetch failed', { cause: { code: 'ENOTFOUND', message: 'do not print proxy credentials' } }));
+  await installTool(alternate, cache, signal(), ops);
+  expect(ops.fetch.mock.calls.map(([url]) => String(url))).toEqual([tool.url, alternate.fallback.url]);
+  expect(ops.log).toHaveBeenCalledWith(expect.stringContaining('ENOTFOUND'));
+  expect(ops.log.mock.calls.flat().join(' ')).not.toContain('proxy credentials');
+  expect(ops.extract).toHaveBeenCalledOnce();
+});
+
+it('uses the verified fallback after a mid-download network failure', async () => {
+  const cache = await temp();
+  const ops = installer();
+  ops.fetch.mockResolvedValueOnce(new Response(new ReadableStream({
+    start(controller) { controller.enqueue(Buffer.from('partial')); },
+    pull(controller) { controller.error(new TypeError('terminated', { cause: { code: 'UND_ERR_SOCKET' } })); },
+  })));
+  await installTool(alternate, cache, signal(), ops);
+  expect(ops.fetch).toHaveBeenCalledTimes(2);
+  expect(ops.extract).toHaveBeenCalledOnce();
+});
+
+it('reports useful network causes when both sources fail', async () => {
+  const cache = await temp();
+  const ops = installer();
+  ops.fetch.mockRejectedValueOnce(new TypeError('fetch failed', { cause: { code: 'ENOTFOUND' } }))
+    .mockRejectedValueOnce(new TypeError('fetch failed', { cause: { errors: [{ code: 'ETIMEDOUT' }] } }));
+  await expect(installTool(alternate, cache, signal(), ops)).rejects.toThrow(/example\.test.*ENOTFOUND.*alternate\.test.*ETIMEDOUT/);
+  expect(ops.extract).not.toHaveBeenCalled();
+  expect(await readdir(cache)).toEqual([]);
+});
+
+it('applies the original checksum to the fallback after a failed HTTP response', async () => {
+  const cache = await temp();
+  const ops = installer();
+  ops.fetch.mockResolvedValueOnce(new Response(null, { status: 503 })).mockResolvedValueOnce(new Response('wrong content'));
+  await expect(installTool(alternate, cache, signal(), ops)).rejects.toThrow('SHA-256');
+  expect(ops.fetch).toHaveBeenCalledTimes(2);
+  expect(ops.extract).not.toHaveBeenCalled();
+});
+
+it('does not fall back after a checksum mismatch, untrusted redirect, or cancellation', async () => {
+  const cache = await temp();
+  const ops = installer();
+  ops.fetch.mockResolvedValueOnce(new Response('wrong content'));
+  await expect(installTool(alternate, cache, signal(), ops)).rejects.toThrow('SHA-256');
+  ops.fetch.mockResolvedValueOnce(Response.redirect(alternate.fallback.url, 302));
+  await expect(installTool(alternate, cache, signal(), ops)).rejects.toThrow('白名单');
+  const abort = new AbortController();
+  ops.fetch.mockImplementationOnce(async () => { abort.abort(); throw new TypeError('fetch failed'); });
+  await expect(installTool(alternate, cache, abort.signal, ops)).rejects.toMatchObject({ name: 'AbortError' });
+  expect(ops.fetch).toHaveBeenCalledTimes(3);
+  expect(ops.extract).not.toHaveBeenCalled();
 });
 
 it('does not publish a partial installation on checksum mismatch or cancellation', async () => {

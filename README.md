@@ -52,7 +52,7 @@ Windows Host 可共享本机主屏，并在本机批准后允许一名观众从�
 npm run share
 ```
 
-默认模式需要 **Windows x64、Node.js 22.12+（含 npm）和网络**。从源码直接启动即可：已有 npm 依赖、FFmpeg、Go 和 OpenSSH 会按需复用；缺少时自动按锁文件安装 npm 依赖，或从固定发行来源下载并校验原生工具。启动器会构建 Windows Host，并把 FFmpeg 路径传给它，无须先设置 `MULTILIVE_FFMPEG`。首次准备后，原生工具和 Host 构建产物缓存在 `.multilive-cache/`；不会修改系统 PATH 或安装服务。需要手动指定编码器时，仍可把 `MULTILIVE_FFMPEG` 设为兼容程序的绝对路径。依赖失败时不会开启隧道。
+默认模式需要 **Windows x64、Node.js 22.12+（含 npm）和网络**。从源码直接启动即可：已有 npm 依赖、FFmpeg、Go 和 OpenSSH 会按需复用；缺少时自动按锁文件安装 npm 依赖，或从固定发行来源下载并校验原生工具。启动器会构建 Windows Host，并把 FFmpeg 路径传给它，无须先设置 `MULTILIVE_FFMPEG`。首次准备后，原生工具和 Host 构建产物缓存在 `.multilive-cache/`；不会修改系统 PATH 或安装服务。需要手动指定编码器时，仍可把 `MULTILIVE_FFMPEG` 设为兼容程序的绝对路径。依赖失败时不会开启隧道。FFmpeg 原站无法下载时会自动尝试同一发布者的 GitHub 地址；两个来源都必须通过同一个 SHA-256 校验。若两个来源都无法访问，可换网络重试，或将 `MULTILIVE_FFMPEG` 指向已安装的可信编码器。
 
 准备完成后，命令构建前端，在独占的回环端口启动房间服务，优先连接 tunl.online（TCP 2222）。首次失败后最多重试 3 次，每次最多等 25 秒，失败后间隔 1 秒；全部失败才会改用 Pinggy（`free.pinggy.io` 的 TCP 443）。公网 HTTPS 和 WSS 检查通过后，Host 会在本机请求确认共享主屏并打开本机管理页。**Host 就绪后，终端才输出完整的远控房间邀请**。将它发给信任的观众；每次控制请求仍需在本机批准。停止共享或按 `Ctrl+C` 会关闭房间和隧道。
 
