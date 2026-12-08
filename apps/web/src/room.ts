@@ -652,9 +652,10 @@ export class Room {
     this.update();
   }
 
-  startNative() {
+  startNative(adminFallbackId?: string) {
     if (!this.snapshot.online || !this.snapshot.nativeAvailable || this.nativeBusy || this.admission || this.capture) return false;
-    if (!this.send({ type: 'native_start' })) return false;
+    if (adminFallbackId && adminFallbackId !== this.snapshot.nativeStatus.adminFallbackId) return false;
+    if (!this.send({ type: 'native_start', adminFallbackId })) return false;
     this.clearNativeTimer();
     this.nativeTimer = window.setTimeout(() => {
       if (this.snapshot.nativeStatus.phase !== 'starting') return;
@@ -663,6 +664,12 @@ export class Room {
     }, 30_000);
     this.update({ error: '', nativeStatus: { type: 'native_status', phase: 'starting' } });
     return true;
+  }
+
+  cancelAdminFallback(adminFallbackId: string) {
+    if (this.snapshot.nativeStatus.adminFallbackId !== adminFallbackId) return;
+    this.send({ type: 'native_stop' });
+    this.update({ nativeStatus: NATIVE_IDLE });
   }
 
   stopNative() {

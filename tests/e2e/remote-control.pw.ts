@@ -210,3 +210,58 @@ test('a loopback operator explicitly starts and manages native sharing without a
   expect(messages.some((message) => message.type === 'sharing' && message.sharing)).toBe(true);
   await expect(operator).toHaveCount(0);
 });
+
+test('administrator sharing requires explicit local confirmation and shows its actual mode', async ({ page }) => {
+  const owner = member('本机用户', false);
+  const viewer = member('访客', false);
+  const session = { roomId: randomUUID(), memberId: owner.id, sessionToken: 'a'.repeat(43), inviteToken: 'b'.repeat(43) };
+  const messages: ClientMessage[] = [];
+  const confirmations = [randomUUID(), randomUUID()];
+  const requestId = randomUUID();
+  await page.route('**/api/local-access', (route) => route.fulfill({ json: { accessToken: 'c'.repeat(43), publicOrigin: 'https://visitors.example' } }));
+  await page.route('**/api/rooms', (route) => route.fulfill({ status: 201, json: session }));
+  await page.routeWebSocket('**/api/signal', (ws) => {
+    const status = (message: object) => ws.send(JSON.stringify({ type: 'native_status', ...message }));
+    ws.onMessage((data) => {
+      const message = JSON.parse(data.toString()) as ClientMessage;
+      messages.push(message);
+      if (message.type === 'hello') {
+        ws.send(JSON.stringify({ type: 'welcome', version: 1, members: [owner, viewer], iceServers: [], nativeAvailable: true }));
+      } else if (message.type === 'native_start') {
+        if (!message.adminFallbackId) status({ phase: 'idle', adminFallbackId: confirmations.shift() });
+        else status({ phase: 'sharing', administrator: true, request: { requestId, name: viewer.name } });
+      } else if (message.type === 'native_stop') status({ phase: 'idle' });
+    });
+  });
+  await page.goto(`/#local=${'d'.repeat(43)}`);
+  await page.getByLabel('昵称').fill(owner.name);
+  await page.getByRole('button', { name: '创建房间' }).click();
+  const choosePrimary = async () => {
+    await page.getByRole('button', { name: '共享屏幕' }).click();
+    await page.getByRole('button', { name: '本机主屏（可申请远控）' }).click();
+  };
+  await choosePrimary();
+  const confirm = page.getByRole('dialog', { name: '以管理员权限共享主屏？' });
+  await expect(confirm).toBeVisible();
+  await expect(confirm.getByRole('button', { name: '关闭弹窗' })).toBeFocused();
+  expect(messages.filter(({ type }) => type === 'native_start')).toEqual([{ type: 'native_start' }]);
+  await page.keyboard.press('Escape');
+  await expect(confirm).toHaveCount(0);
+  await expect.poll(() => messages.at(-1)).toEqual({ type: 'native_stop' });
+
+  const id = confirmations[0];
+  await choosePrimary();
+  await confirm.getByRole('button', { name: '确认使用管理员权限' }).click();
+  await expect(confirm).toHaveCount(0);
+  const operator = page.getByRole('region', { name: '本机主屏共享状态' });
+  await expect(operator.getByText('管理员权限', { exact: true })).toBeVisible();
+  await expect(operator.getByRole('button', { name: '允许' })).toBeVisible();
+  expect(messages.filter(({ type }) => type === 'native_start')).toEqual([
+    { type: 'native_start' }, { type: 'native_start' }, { type: 'native_start', adminFallbackId: id },
+  ]);
+  expect(messages.some(({ type }) => type === 'native_decision')).toBe(false);
+  await operator.getByRole('button', { name: '允许' }).click();
+  await expect.poll(() => messages.at(-1)).toEqual({ type: 'native_decision', requestId, approved: true });
+  await operator.getByRole('button', { name: '停止共享' }).click();
+  await expect(operator).toHaveCount(0);
+});

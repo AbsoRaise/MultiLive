@@ -62,7 +62,7 @@ npm run share
 npm run share -- --view-only
 ```
 
-仅观看模式可加 `--no-open`，之后手动打开终端显示的公网首页。主屏远控需要通过启动器自动打开的本机入口进入房间。
+仅观看模式可加 `--no-open`，之后手动打开终端显示的公网首页。主屏远控需要通过启动器自动打开的本机入口进入房间。如果 Windows 未提供普通 UAC 关联令牌，临时隧道不会以管理员权限共享。已提升的启动环境可在显式本机或可信自管 HTTPS 模式下，由本机用户确认后仅对本次共享回退。参见 [Windows Host：缺少普通 UAC 令牌时](apps/host/README.md#缺少普通-uac-令牌时)。
 
 要跳过 tunl.online、直接使用 Pinggy，可运行：
 

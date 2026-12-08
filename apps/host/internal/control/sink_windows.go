@@ -86,24 +86,25 @@ func keyboardEvent(scan uint16, down bool) winInput {
 // Native state additionally records which Win32 key/button was successfully
 // pressed. Never try to release an input inferred solely from OS key state.
 type windowsSink struct {
-	mu      sync.Mutex
-	source  pixelBounds
-	monitor uintptr
-	initial displaySnapshot
-	keys    map[string]uintptr
-	buttons [3]bool // physical left, middle and right
+	mu            sync.Mutex
+	source        pixelBounds
+	monitor       uintptr
+	initial       displaySnapshot
+	keys          map[string]uintptr
+	buttons       [3]bool // physical left, middle and right
+	administrator bool
 }
 
 // NewWindowsSink binds injection to one full physical monitor at its current
 // layout, orientation and scale. It does not switch desktops or elevate.
-func NewWindowsSink(x, y, w, h int) (Sink, error) {
+func NewWindowsSink(x, y, w, h int, administrator bool) (Sink, error) {
 	source, ok := boundsFromGeometry(x, y, w, h)
 	if !ok {
 		return nil, errNativeUnavailable
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if !desktopAvailable() || setThreadDPI.Find() != nil || getMonitorScale.Find() != nil {
+	if checkDesktopMode(administrator) != nil || setThreadDPI.Find() != nil || getMonitorScale.Find() != nil {
 		return nil, errNativeUnavailable
 	}
 	previous := enterPhysicalDPI()
@@ -117,7 +118,7 @@ func NewWindowsSink(x, y, w, h int) (Sink, error) {
 	}
 	for _, monitor := range initial.monitors {
 		if monitor.bounds == source {
-			return &windowsSink{source: source, monitor: monitor.handle, initial: initial, keys: make(map[string]uintptr)}, nil
+			return &windowsSink{source: source, monitor: monitor.handle, initial: initial, keys: make(map[string]uintptr), administrator: administrator}, nil
 		}
 	}
 	return nil, errNativeUnavailable
@@ -138,7 +139,7 @@ func (s *windowsSink) Apply(input Input) error {
 	}
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	if !desktopAvailable() {
+	if checkDesktopMode(s.administrator) != nil {
 		return errNativeUnavailable
 	}
 	previous := enterPhysicalDPI()
@@ -328,7 +329,7 @@ func (s *windowsSink) Release(input Input) {
 		vk, held := s.keys[input.Code]
 		delete(s.keys, input.Code)
 		scan := keyScans[input.Code]
-		if held && desktopAvailable() && mappedKey(scan, 0) == vk {
+		if held && checkDesktopMode(s.administrator) == nil && mappedKey(scan, 0) == vk {
 			inject(keyboardEvent(scan, false))
 		}
 	case "button":
@@ -339,7 +340,7 @@ func (s *windowsSink) Release(input Input) {
 		if s.buttons[index] {
 			s.buttons[index] = false
 			button := physicalButtons[index]
-			if desktopAvailable() {
+			if checkDesktopMode(s.administrator) == nil {
 				inject(mouseEvent(0, 0, 0, button.up))
 			}
 		}
@@ -365,7 +366,7 @@ type nativeMonitorInfo struct {
 
 type nativeDisplayMode struct {
 	device                          [32]uint16
-	spec, driver, size, driverExtra  uint16
+	spec, driver, size, driverExtra uint16
 	fields                          uint32
 	x, y                            int32
 	orientation, fixedOutput        uint32

@@ -48,11 +48,19 @@ func DesktopAvailable() bool { return CheckDesktop() == nil }
 
 func desktopAvailable() bool { return checkDesktop() == nil }
 
-func checkDesktop() error {
-	if err := CheckStandardToken(windows.GetCurrentProcessToken()); err != nil {
+func checkDesktop() error { return checkDesktopMode(false) }
+
+func checkDesktopMode(administrator bool) error {
+	if err := checkDesktopToken(windows.GetCurrentProcessToken(), administrator); err != nil {
 		return err
 	}
 	return checkInteractiveDesktop()
+}
+
+func CheckAdministratorDesktop() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	return checkDesktopMode(true)
 }
 
 // CheckInteractiveDesktop verifies that the current session and input desktop are active.
@@ -105,7 +113,9 @@ func userObjectName(handle uintptr) string {
 }
 
 // CheckStandardToken requires a medium-integrity token without elevation or UIAccess.
-func CheckStandardToken(token windows.Token) error {
+func CheckStandardToken(token windows.Token) error { return checkDesktopToken(token, false) }
+
+func checkDesktopToken(token windows.Token, administrator bool) error {
 	for _, item := range [...]struct {
 		kind    uint32
 		name    string
@@ -121,6 +131,12 @@ func CheckStandardToken(token windows.Token) error {
 		if size != 4 {
 			return fmt.Errorf("无法确认 Windows 进程权限 %s：返回数据长度异常", item.name)
 		}
+		if item.kind == windows.TokenElevation && administrator {
+			if value == 0 {
+				return errors.New("本次共享的管理员进程未以管理员权限运行")
+			}
+			continue
+		}
 		if value != 0 {
 			return errors.New(item.message)
 		}
@@ -133,13 +149,17 @@ func CheckStandardToken(token windows.Token) error {
 	if err := windows.GetTokenInformation(token, windows.TokenIntegrityLevel, (*byte)(unsafe.Pointer(&integrity)), uint32(unsafe.Sizeof(integrity)), &size); err != nil {
 		return fmt.Errorf("无法读取 Windows 进程完整性级别：%w", err)
 	}
-	const mediumIntegrity = 0x2000
+	const mediumIntegrity, highIntegrity = 0x2000, 0x3000
 	sid := integrity.Label.Sid
 	if sid == nil || sid.SubAuthorityCount() != 1 {
 		return errors.New("无法确认 Windows 进程的完整性级别")
 	}
-	if level := sid.SubAuthority(0); level != mediumIntegrity {
-		return fmt.Errorf("进程完整性级别为 0x%X，Host 需要普通用户级别 0x2000；请从普通终端启动", level)
+	want := uint32(mediumIntegrity)
+	if administrator {
+		want = highIntegrity
+	}
+	if level := sid.SubAuthority(0); level != want {
+		return fmt.Errorf("进程完整性级别为 0x%X，当前 Host 模式需要 0x%X；请勿通过系统服务启动", level, want)
 	}
 	return nil
 }
@@ -191,10 +211,10 @@ func Confirm(title, text string) bool {
 
 // EmergencyPressed polls the local Ctrl+Alt+F10 chord. Alt and F10 are not
 // available to remote input. The host must poll and revoke on detection.
-func EmergencyPressed() bool {
+func EmergencyPressed(administrator bool) bool {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	return desktopAvailable() && asyncDown(vkControl) && asyncDown(vkAlt) && asyncDown(vkF10)
+	return checkDesktopMode(administrator) == nil && asyncDown(vkControl) && asyncDown(vkAlt) && asyncDown(vkF10)
 }
 
 func asyncDown(vk uintptr) bool {

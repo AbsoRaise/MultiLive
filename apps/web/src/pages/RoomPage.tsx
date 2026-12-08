@@ -57,8 +57,8 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
   const code = session.roomId.slice(0, 8).toUpperCase();
   const tunnelMinutes = state.online ? state.tunnelMinutes : undefined;
   const { nativeAvailable, nativeStatus, nativeStopping, nativeDecision } = state;
-  const { request, controller } = nativeStatus;
-  const nativeSharing = nativeStatus.phase === 'sharing' || Boolean('nativeHost' in self && self.nativeHost);
+  const { request, controller, adminFallbackId, administrator } = nativeStatus;
+  const nativeSharing = nativeAvailable ? nativeStatus.phase === 'sharing' : Boolean('nativeHost' in self && self.nativeHost);
   const controlDisabled = 'remoteControl' in self && self.remoteControl?.status === 'disabled';
 
   function stopNative() {
@@ -121,6 +121,7 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
       {nativeAvailable && nativeBusy && <section className="native-share-status" aria-label="本机主屏共享状态">
         <div role="status">
           <strong>{nativeStopping ? '正在停止本机主屏…' : nativeSharing ? '正在共享本机主屏' : '正在启动本机主屏…'}</strong>
+          {administrator && <span><strong>管理员权限</strong> · 获批访客可以操作以管理员权限运行的应用。</span>}
           {nativeSharing && (controlDisabled
             ? <span>本次共享的远控已停用。重新共享主屏后可接受申请。</span>
             : <span>{controller ? `${controller} 正在远程控制。` : request ? `${request.name} 请求远程控制。` : '访客可以申请远程控制。'} 本机可按 Ctrl+Alt+F10 停止控制。</span>)}
@@ -194,6 +195,16 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
           : <button type="button" className="button" disabled={busy || !state.online} onClick={() => { setSourceOpen(false); void startCapture(); }}>浏览器共享（仅观看）</button>)}
         {nativeAvailable && <button type="button" className="button primary" disabled={nativeBusy || busy || !state.online}
           onClick={() => { setSourceOpen(false); void startNativeCapture(); }}>本机主屏（可申请远控）</button>}
+      </div>
+    </Modal>}
+    {nativeAvailable && adminFallbackId && <Modal title="以管理员权限共享主屏？" icon="alert"
+      onClose={() => connection?.cancelAdminFallback(adminFallbackId)}>
+      <p>Windows 未提供普通权限关联令牌。继续后仅本次共享可使用管理员权限，获批访客可以操作以管理员权限运行的应用。</p>
+      <p>访客仍需逐次获得你的批准。只允许你信任的人操作；本机可按 Ctrl+Alt+F10 急停。</p>
+      <div className="modal-actions">
+        <button type="button" className="button" onClick={() => connection?.cancelAdminFallback(adminFallbackId)}>取消</button>
+        <button type="button" className="button primary" disabled={!state.online || busy || nativeBusy}
+          onClick={() => void startNativeCapture(adminFallbackId)}>确认使用管理员权限</button>
       </div>
     </Modal>}
     {confirmOverflow && <Modal title={`当前已有 ${STANDARD_SHARES} 路标准共享`} icon="alert" onClose={cancelOverflow}>

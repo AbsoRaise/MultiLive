@@ -4,6 +4,9 @@
 #ifndef AppVersion
   #error AppVersion is required
 #endif
+#ifndef AppIcon
+  #error AppIcon is required
+#endif
 
 [Setup]
 AppId={{D519A0C9-881E-40C8-ADDB-44ECD92177A0}
@@ -19,6 +22,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0.17763
 UninstallDisplayIcon={app}\MultiLive.exe
+SetupIconFile={#AppIcon}
 CloseApplications=yes
 RestartApplications=no
 Compression=lzma2

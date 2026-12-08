@@ -221,7 +221,7 @@ export function useRoom(session: Session, access?: LocalOperatorAccess) {
     }
   }
 
-  async function startNativeCapture() {
+  async function startNativeCapture(adminFallbackId?: string) {
     const current = room.current;
     if (!current || !state.online || !state.nativeAvailable || current.nativeBusy || choosing.current || microphoneTask.current) return;
     choosing.current = true;
@@ -229,7 +229,7 @@ export function useRoom(session: Session, access?: LocalOperatorAccess) {
     setNotice('');
     try {
       if (localRef.current) await stopCapture();
-      if (room.current === current && !current.startNative()) setNotice('无法启动本机主屏，请检查连接后重试。');
+      if (room.current === current && !current.startNative(adminFallbackId)) setNotice('无法启动本机主屏，请检查连接后重试。');
     } finally {
       choosing.current = false;
       if (room.current === current) setBusy(false);

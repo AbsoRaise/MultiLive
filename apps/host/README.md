@@ -1,6 +1,6 @@
 # Windows Host（预览）
 
-Windows Host 用于有人值守的远程协助。使用 `npm run share` 时，分享者在本机的 MultiLive 房间页面发布主屏并处理控制申请，访客通过浏览器观看和申请。Host 在普通权限的 Windows x64 交互桌面运行，支持共享主显示器，最高 1280×720、约 15 fps，无系统声音。不支持锁屏、无人值守或系统服务。
+Windows Host 用于有人值守的远程协助。使用 `npm run share` 时，分享者在本机的 MultiLive 房间页面发布主屏并处理控制申请，访客通过浏览器观看和申请。Host 默认在普通权限的 Windows x64 交互桌面运行，支持共享主显示器，最高 1280×720、约 15 fps，无系统声音。不支持锁屏、无人值守或系统服务。
 
 ## 从源码构建
 
@@ -22,7 +22,7 @@ go -C .\apps\host build -trimpath -o .\bin\multilive-host.exe .
 
 `npm run share` 默认使用 tunl.online 临时隧道，探针未通过时按规则重试，最终由 Pinggy 兜底。公网检查通过后会在本机打开 MultiLive 大厅。用自己的昵称创建或加入房间，在「共享屏幕」中选择「本机主屏（可申请远控）」才会启动 Host，画面归在当前成员名下。从房间复制访客邀请。仅观看可用 `npm run share -- --view-only`。
 
-可以从管理员终端启动。托管启动器会为当前桌面用户启动普通权限的 Host，采集和键鼠都在普通权限下运行，Windows 会限制向已提权窗口注入键鼠。若当前登录没有匹配的普通 UAC 令牌，请从该桌面用户的普通终端启动。
+默认使用普通权限，即使从管理员终端启动，Host 也会先尝试为当前桌面用户取得普通权限。使用 tunl.online 或 Pinggy 时，如果 Windows 没提供普通 UAC 关联令牌，请从该桌面用户的普通终端启动；临时隧道不会以管理员权限共享。
 
 只做本机测试时，显式使用：
 
@@ -39,6 +39,18 @@ npm run share -- --remote-control --origin https://meeting.example.org
 ```
 
 将域名替换为你的可信入口。服务仅监听回环，不会代配代理、证书或防火墙。跨网无法 WebRTC 直连时，可按项目说明配置 `STUN_URLS`、`TURN_URLS` 和 `TURN_SECRET`。
+
+## 缺少普通 UAC 令牌时
+
+在已提升的终端使用上面的显式本机或可信自管 HTTPS 模式。安装版可在安装目录从管理员 PowerShell 运行：
+
+```powershell
+.\MultiLive.exe --remote-control --origin https://meeting.example.org
+```
+
+只在本机测试时省略 `--origin` 及域名。由启动器打开本机房间后，选择「本机主屏（可申请远控）」。仅当 Windows 明确没有提供普通 UAC 关联令牌时，页面才会显示管理员共享确认。确认在 60 秒内有效，只能使用一次；取消、断开或切换连接后需重新选择主屏。即使确认，仍先尝试普通权限；只有再次遇到相同错误才会使用进程已有的管理员权限，不会请求提权。
+
+管理员共享会在本机房间标明权限，获批访客可以操作以管理员权限运行的应用，但仍需逐次批准。停止共享后不会自动恢复。锁屏、UAC 安全桌面、后台服务和无人值守不受支持，tunl.online 和 Pinggy 不提供管理员回退。
 
 ## 加入另一个房间并共享
 

@@ -48,6 +48,25 @@ func TestManagedTokenIdentity(t *testing.T) {
 	}
 }
 
+func TestMissingLinkedTokenClassification(t *testing.T) {
+	for _, tc := range []struct {
+		err     error
+		missing bool
+	}{
+		{windows.ERROR_NO_SUCH_LOGON_SESSION, true},
+		{windows.ERROR_ACCESS_DENIED, false},
+		{windows.ERROR_INVALID_PARAMETER, false},
+	} {
+		classified := linkedTokenError(tc.err)
+		if !errors.Is(classified, tc.err) || errors.Is(classified, errMissingLinkedToken) != tc.missing {
+			t.Fatalf("unexpected classification of %v: %v", tc.err, classified)
+		}
+	}
+	if errors.Is(fmt.Errorf("worker start: %w", windows.ERROR_NO_SUCH_LOGON_SESSION), errMissingLinkedToken) {
+		t.Fatal("classified an unrelated Windows call as missing a linked token")
+	}
+}
+
 func TestOrdinaryTerminalDoesNotRelaunch(t *testing.T) {
 	elevated, err := tokenDWORD(windows.GetCurrentProcessToken(), windows.TokenElevation)
 	if err != nil {
@@ -56,8 +75,8 @@ func TestOrdinaryTerminalDoesNotRelaunch(t *testing.T) {
 	if elevated != 0 {
 		t.Skip("requires an ordinary terminal")
 	}
-	if handled, err := launchManagedIfElevated(context.Background(), ""); handled || err != nil {
-		t.Fatalf("ordinary terminal was rerouted: %v, %v", handled, err)
+	if handled, elevated, err := launchManagedIfElevated(context.Background(), "", strings.NewReader(""), true); handled || elevated || err != nil {
+		t.Fatalf("ordinary terminal was rerouted: %v, %v, %v", handled, elevated, err)
 	}
 	if token, err := ordinaryDesktopToken(); err == nil {
 		token.Close()

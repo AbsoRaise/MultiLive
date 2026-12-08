@@ -7,7 +7,7 @@ import type { RawData, WebSocket } from 'ws';
 import { CHAT_HISTORY_LIMIT, clientMessage, createBody, joinBody } from '@multi-live/protocol';
 import type { ChatMessage, IceServer, Member, NativeStatus, Quality, QualityReason, RemoteControl, ServerMessage, Session, ShareTier } from '@multi-live/protocol';
 import type { ServerConfig } from '#config';
-import type { LocalOperator } from './local-operator.ts';
+import { MissingLinkedTokenError, type LocalOperator } from './local-operator.ts';
 
 const MAX_ROOMS = 256;
 const MAX_MEMBERS = 8;
@@ -24,6 +24,7 @@ const MAX_MESSAGES_PER_WINDOW = 120;
 const CHAT_INTERVAL_MS = 750;
 const CONTROL_REQUEST_TTL_MS = 30_000;
 const CONTROL_REQUEST_INTERVAL_MS = 2_000;
+const ADMIN_FALLBACK_TTL_MS = 60_000;
 
 type Share = {
   id: string;
@@ -40,6 +41,8 @@ type Share = {
 type Connection = { id: string; socket: WebSocket };
 type OperatorRequest = { requestId: string; memberId: string; connectionId: string; name: string; expires: number };
 type NativePublication = {
+  administrator?: true;
+  awaitingPermissionMode?: true;
   sessionToken: string;
   abort: AbortController;
   connection?: Connection;
@@ -55,6 +58,7 @@ type RoomMember = {
   share: Share | null;
   connection?: Connection;
   native?: NativePublication;
+  adminFallback?: { id: string; connectionId: string; expires: number; timer: NodeJS.Timeout };
   expiry?: NodeJS.Timeout;
   lastChatAt?: number;
   lastControlAt?: number;
@@ -192,9 +196,12 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
   function sendNativeState(member: RoomMember, error?: string) {
     if (!member.connection) return;
     const native = member.native;
-    const message: NativeStatus = { type: 'native_status', phase: native ? (member.share ? 'sharing' : 'starting') : 'idle' };
+    const message: NativeStatus = { type: 'native_status',
+      phase: native ? (member.share && !native.awaitingPermissionMode ? 'sharing' : 'starting') : 'idle' };
     if (native?.pending) message.request = { requestId: native.pending.requestId, name: native.pending.name };
     if (native?.controller) message.controller = native.controller.name;
+    if (native?.administrator) message.administrator = true;
+    if (member.adminFallback && performance.now() < member.adminFallback.expires) message.adminFallbackId = member.adminFallback.id;
     if (error) message.error = error;
     send(member.connection.socket, message);
   }
@@ -205,9 +212,19 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     native.pending = undefined;
   }
 
+  function clearAdminFallback(member: RoomMember) {
+    clearTimeout(member.adminFallback?.timer);
+    member.adminFallback = undefined;
+  }
+
   function stopNative(room: Room, member: RoomMember, error?: string) {
     const native = member.native;
-    if (!native) return;
+    const hadFallback = Boolean(member.adminFallback);
+    clearAdminFallback(member);
+    if (!native) {
+      if (hadFallback) sendNativeState(member, error);
+      return;
+    }
     member.native = undefined;
     clearPending(native);
     native.abort.abort();
@@ -217,8 +234,17 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     sendNativeState(member, error);
   }
 
-  function startNative(room: Room, member: RoomMember) {
-    if (!operator) return;
+  function startNative(room: Room, member: RoomMember, adminFallbackId?: string) {
+    const connection = member.connection;
+    if (!operator || !connection) return;
+    const fallback = member.adminFallback;
+    const allowAdminFallback = operator.allowAdminFallback && fallback && adminFallbackId === fallback.id &&
+      connection.id === fallback.connectionId && performance.now() < fallback.expires ? true : undefined;
+    clearAdminFallback(member);
+    if (adminFallbackId && !allowAdminFallback) {
+      sendNativeState(member, '管理员共享确认已失效。请重新选择本机主屏。');
+      return;
+    }
     if (activeRunner || member.share || member.native) {
       sendNativeState(member, '本机主屏尚不可用，请先停止当前共享后重试。');
       return;
@@ -227,19 +253,54 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
       sendNativeState(member, '已有 4 路标准共享。请等一路结束后再共享本机主屏。');
       return;
     }
-    const native: NativePublication = { sessionToken: randomBytes(32).toString('base64url'), abort: new AbortController() };
+    const native: NativePublication = { sessionToken: randomBytes(32).toString('base64url'), abort: new AbortController(),
+      awaitingPermissionMode: allowAdminFallback };
     member.native = native;
     sendNativeState(member);
     const timeout = setTimeout(() => {
-      if (member.native === native && !member.share) stopNative(room, member, '本机主屏启动超时，请检查 Windows Host 和 FFmpeg。');
+      if (member.native === native && (!member.share || native.awaitingPermissionMode)) {
+        stopNative(room, member, '本机主屏启动超时，请检查 Windows Host 和 FFmpeg。');
+      }
     }, 25_000).unref();
     activeRunner = Promise.resolve().then(() => operator.runHost({
       signalOrigin: operator.signalOrigin(),
       session: { roomId: room.id, memberId: member.id, sessionToken: native.sessionToken },
-      attached: true, signal: native.abort.signal, ready() { clearTimeout(timeout); },
+      attached: true, allowAdminFallback, signal: native.abort.signal, ready(administrator) {
+        if (member.native !== native) return;
+        clearTimeout(timeout);
+        if (administrator && !allowAdminFallback) {
+          stopNative(room, member, '未确认管理员共享，已停止。');
+          return;
+        }
+        native.administrator = administrator;
+        if (native.awaitingPermissionMode) {
+          native.awaitingPermissionMode = undefined;
+          sendNativeState(member);
+        }
+      },
     })).then(
       () => { if (member.native === native) stopNative(room, member); },
-      () => { if (member.native === native) stopNative(room, member, 'Windows Host 已退出，请查看启动终端。'); },
+      (error: unknown) => {
+        if (member.native !== native) return;
+        if (error instanceof MissingLinkedTokenError && !native.connection && member.connection === connection) {
+          if (operator.allowAdminFallback && !allowAdminFallback) {
+            stopNative(room, member);
+            const id = randomUUID();
+            const timer = setTimeout(() => {
+              if (member.adminFallback?.id !== id) return;
+              clearAdminFallback(member);
+              sendNativeState(member, '管理员共享确认已过期。请重新选择本机主屏。');
+            }, ADMIN_FALLBACK_TTL_MS).unref();
+            member.adminFallback = { id, connectionId: connection.id, expires: performance.now() + ADMIN_FALLBACK_TTL_MS, timer };
+            sendNativeState(member);
+          } else {
+            const reason = operator.allowAdminFallback ? '管理员共享未能启动，请查看启动终端。' : '临时隧道不支持管理员回退，请从普通桌面启动。';
+            stopNative(room, member, `Windows 未提供普通权限关联令牌。${reason}`);
+          }
+          return;
+        }
+        stopNative(room, member, 'Windows Host 已退出，请查看启动终端。');
+      },
     ).finally(() => {
       clearTimeout(timeout);
       activeRunner = undefined;
@@ -486,7 +547,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
           break;
         }
         case 'native_start':
-          if (local) startNative(room, member);
+          if (local) startNative(room, member, message.adminFallbackId);
           break;
         case 'native_stop':
           if (local) stopNative(room, member);
@@ -503,7 +564,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
         }
         case 'native_decision': {
           const publication = member.native;
-          if (!local || !publication?.connection || publication.pending?.requestId !== message.requestId ||
+          if (!local || !publication?.connection || publication.awaitingPermissionMode || publication.pending?.requestId !== message.requestId ||
               performance.now() >= publication.pending.expires) break;
           clearPending(publication);
           sendNativeState(member);

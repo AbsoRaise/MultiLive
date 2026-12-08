@@ -4,15 +4,18 @@ import type { IncomingMessage, Server } from 'node:http';
 import type { LocalAccess } from '@multi-live/protocol';
 import type { ManagedHostRoom } from './remote-share.ts';
 
+export class MissingLinkedTokenError extends Error {}
+
 export type LocalOperator = {
   isPrivate: (request: IncomingMessage) => boolean;
   signalOrigin: () => string;
   exchange: (token: string) => LocalAccess | undefined;
   verify: (token: string | undefined) => boolean;
   runHost: (room: ManagedHostRoom) => Promise<void>;
+  allowAdminFallback: boolean;
 };
 
-export function localOperator(runHost: LocalOperator['runHost'], publicOrigin: () => string | undefined) {
+export function localOperator(runHost: LocalOperator['runHost'], publicOrigin: () => string | undefined, allowAdminFallback = false) {
   let origin: URL | undefined;
   let port: number | undefined;
   let bootstrap: { token: string; expires: number } | undefined;
@@ -31,6 +34,7 @@ export function localOperator(runHost: LocalOperator['runHost'], publicOrigin: (
     },
     verify: (token) => !!(token && accessToken && equal(token, accessToken)),
     runHost,
+    allowAdminFallback,
   };
 
   return {

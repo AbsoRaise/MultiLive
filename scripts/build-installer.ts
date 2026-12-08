@@ -157,8 +157,13 @@ async function main() {
     const license = join(payload, 'licenses');
     for (const dir of [bin, runtime, license]) await mkdir(dir, { recursive: true });
     const go = process.env.MULTILIVE_BUILD_GO ?? 'go.exe';
-    await run(go, ['-C', join(root, 'apps', 'host'), 'build', '-mod=readonly', '-trimpath', '-o', join(bin, 'multilive-host.exe'), '.'], root, goEnv, signal);
-    await run(go, ['-C', join(root, 'apps', 'host'), 'build', '-mod=readonly', '-trimpath', '-o', join(payload, 'MultiLive.exe'), './cmd/multilive'], root, goEnv, signal);
+    const host = join(bin, 'multilive-host.exe');
+    const launcher = join(payload, 'MultiLive.exe');
+    const icon = join(work, 'MultiLive.ico');
+    const hostRoot = join(root, 'apps', 'host');
+    await run(go, ['-C', hostRoot, 'build', '-mod=readonly', '-trimpath', '-o', host, '.'], root, goEnv, signal);
+    await run(go, ['-C', hostRoot, 'build', '-mod=readonly', '-trimpath', '-o', launcher, './cmd/multilive'], root, goEnv, signal);
+    await run(go, ['-C', hostRoot, 'run', '-mod=readonly', './cmd/windowsicon', join(root, 'multilive-icon.png'), icon, launcher, host], root, goEnv, signal);
     await copyFile(join(nodeDir!, node.files[0]), join(runtime, 'node.exe'));
     await copyFile(join(nodeDir!, node.files[1]), join(license, 'Node-LICENSE.txt'));
     await copyFile(join(ffmpegDir!, ffmpeg.files[0]), join(bin, 'ffmpeg.exe'));
@@ -184,7 +189,7 @@ async function main() {
       'https://github.com/FFmpeg/FFmpeg/commit/74e4393595',
       source ? '完整对应源代码由发布方提供，请与 FFmpeg 构建信息核对。' : '内部测试构建：未附完整对应源代码，请勿公开再分发。', ''].join('\n'));
     if (compiler) {
-      await run(compiler, ['/Qp', `/DPayloadDir=${payload}`, `/DAppVersion=${version}`, `/O${work}`, join(root, 'deploy', 'windows', 'MultiLive.iss')], root, env, signal);
+      await run(compiler, ['/Qp', `/DPayloadDir=${payload}`, `/DAppVersion=${version}`, `/DAppIcon=${icon}`, `/O${work}`, join(root, 'deploy', 'windows', 'MultiLive.iss')], root, env, signal);
       const setup = join(work, 'MultiLive-Setup.exe');
       await writeFile(`${setup}.sha256`, `${await digest(setup)}  MultiLive-Setup.exe\n`);
     }

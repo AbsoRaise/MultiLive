@@ -47,12 +47,7 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) { return nil } else if err != nil { return err }
 	if flags.NArg() != 0 { return errors.New("独立加入时请在终端提示后粘贴邀请链接，不要把邀请作为命令参数") }
 	managed := *managedFlag || worker
-	if *managedFlag && !worker && runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
-		if handled, err := launchManagedIfElevated(ctx, *encoder); handled {
-			return err
-		}
-	}
-	if !worker {
+	if !managed {
 		if err := checkHostDesktop(runtime.GOOS, runtime.GOARCH, control.CheckDesktop); err != nil {
 			return err
 		}
@@ -64,13 +59,14 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 	var credentials session.Credentials
 	var invite session.Invite
 	var publicOrigin string
-	var attached bool
+	var attached, allowAdminFallback, administrator bool
 	if managed {
 		// The elevated launcher releases this input only after binding the worker to its job.
 		var launch struct {
 			session.Credentials
-			PublicOrigin string `json:"publicOrigin"`
-			Attached     bool   `json:"attached"`
+			PublicOrigin       string `json:"publicOrigin"`
+			Attached           bool   `json:"attached"`
+			AllowAdminFallback bool   `json:"allowAdminFallback"`
 		}
 		line, err := readLine(reader)
 		if err != nil || json.Unmarshal([]byte(line), &launch) != nil || launch.Credentials.Validate() != nil {
@@ -82,15 +78,31 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 		if err != nil {
 			return err
 		}
-		go func(){
+		allowAdminFallback = launch.AllowAdminFallback && attached && strings.HasPrefix(credentials.Origin, "http://127.0.0.1:")
+		if !worker && runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
+			// Replay only the validated first line, then forward EOF from the parent pipe.
+			var handled bool
+			handled, administrator, err = launchManagedIfElevated(ctx, *encoder, io.MultiReader(strings.NewReader(line+"\n"), reader), allowAdminFallback)
+			if handled {
+				if attached && errors.Is(err, errMissingLinkedToken) {
+					fmt.Fprintln(output, "missing-linked-token")
+				}
+				return err
+			}
+		}
+		go func() {
 			// The parent holds stdin open while this room is running.
 			_, _ = reader.ReadByte()
 			cancel()
 		}()
 	}
 
-	if worker {
-		if err := checkHostDesktop(runtime.GOOS, runtime.GOARCH, control.CheckDesktop); err != nil {
+	checkDesktop := control.CheckDesktop
+	if administrator {
+		checkDesktop = control.CheckAdministratorDesktop
+	}
+	if managed {
+		if err := checkHostDesktop(runtime.GOOS, runtime.GOARCH, checkDesktop); err != nil {
 			return err
 		}
 	}
@@ -104,7 +116,7 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 	if err != nil { return err }
 	display, err := capture.Primary()
 	if err != nil { return errors.New("无法读取本机主显示器") }
-	sink, err := control.NewWindowsSink(display.X, display.Y, display.Width, display.Height)
+	sink, err := control.NewWindowsSink(display.X, display.Y, display.Width, display.Height, administrator)
 	if err != nil { return errors.New("本机桌面无法初始化输入执行端") }
 
 	if !managed {
@@ -122,7 +134,8 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 		Capture: func(ctx context.Context, send func([]byte, time.Duration) error) error {
 			return capture.Stream(ctx, path, display, send)
 		},
-		DesktopOK: control.DesktopAvailable, EmergencyStop: control.EmergencyPressed,
+		DesktopOK:     func() bool { return checkDesktop() == nil },
+		EmergencyStop: func() bool { return control.EmergencyPressed(administrator) },
 	}
 	var operator *panel.Panel
 	if !attached {
@@ -180,7 +193,10 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 		if worker {
 			fmt.Fprintln(diagnostics, "Windows Host 正以普通权限运行。")
 		}
-		if managed {
+		if administrator {
+			fmt.Fprintln(diagnostics, "本次主屏共享正在使用管理员权限。仅批准你信任的请求者。")
+			fmt.Fprintln(output, "ready-administrator")
+		} else if managed {
 			fmt.Fprintln(output, "ready")
 		} else {
 			fmt.Fprintln(output, "已加入房间并共享主显示器，Ctrl+C 结束共享。")

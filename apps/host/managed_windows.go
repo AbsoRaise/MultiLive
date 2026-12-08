@@ -17,22 +17,34 @@ import (
 
 var createProcessWithToken = windows.NewLazySystemDLL("advapi32.dll").NewProc("CreateProcessWithTokenW")
 
-func launchManagedIfElevated(ctx context.Context, encoder string) (bool, error) {
+var errMissingLinkedToken = errors.New("Windows 未提供当前用户的 UAC 普通关联令牌，请使用普通终端")
+
+func launchManagedIfElevated(ctx context.Context, encoder string, input io.Reader, allowFallback bool) (handled, administrator bool, err error) {
 	elevated, err := tokenDWORD(windows.GetCurrentProcessToken(), windows.TokenElevation)
 	if err != nil {
-		return true, fmt.Errorf("无法判断托管启动器的 Windows 权限：%w", err)
+		return true, false, fmt.Errorf("无法判断托管启动器的 Windows 权限：%w", err)
 	}
 	if elevated == 0 {
-		return false, nil
+		return false, false, nil
 	}
 	if err := control.CheckInteractiveDesktop(); err != nil {
-		return true, fmt.Errorf("Windows Host 托管启动的桌面检查失败：%w", err)
+		return true, false, fmt.Errorf("Windows Host 托管启动的桌面检查失败：%w", err)
 	}
-	err = runUnelevatedHost(ctx, encoder)
+	err = runUnelevatedHost(ctx, encoder, input)
+	if allowFallback && errors.Is(err, errMissingLinkedToken) && ctx.Err() == nil {
+		return false, true, nil
+	}
 	if err != nil && !errors.Is(err, context.Canceled) {
 		err = fmt.Errorf("无法以普通权限运行 Windows Host：%w", err)
 	}
-	return true, err
+	return true, false, err
+}
+
+func linkedTokenError(err error) error {
+	if errors.Is(err, windows.ERROR_NO_SUCH_LOGON_SESSION) {
+		return fmt.Errorf("%w：%w", errMissingLinkedToken, err)
+	}
+	return fmt.Errorf("无法读取当前用户的 UAC 普通关联令牌：%w", err)
 }
 
 func ordinaryDesktopToken() (windows.Token, error) {
@@ -43,7 +55,7 @@ func ordinaryDesktopToken() (windows.Token, error) {
 	defer current.Close()
 	linked, err := current.GetLinkedToken()
 	if err != nil {
-		return 0, fmt.Errorf("Windows 未提供当前用户的 UAC 普通关联令牌，请使用普通终端：%w", err)
+		return 0, linkedTokenError(err)
 	}
 	defer linked.Close()
 	if err := control.CheckStandardToken(linked); err != nil {
@@ -162,7 +174,7 @@ func configureManagedPanel(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_BREAKAWAY_FROM_JOB}
 }
 
-func runUnelevatedHost(ctx context.Context, encoder string) error {
+func runUnelevatedHost(ctx context.Context, encoder string, input io.Reader) error {
 	token, err := ordinaryDesktopToken()
 	if err != nil {
 		return err
@@ -216,7 +228,7 @@ func runUnelevatedHost(ctx context.Context, encoder string) error {
 		return err
 	}
 
-	return relayManagedWorker(ctx, job, process, os.Stdin, inW, os.Stdout, outR, os.Stderr, errR)
+	return relayManagedWorker(ctx, job, process, input, inW, os.Stdout, outR, os.Stderr, errR)
 }
 
 func bindManagedWorker(job, process windows.Handle) error {

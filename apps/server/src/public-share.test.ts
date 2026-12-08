@@ -6,6 +6,9 @@ import type { ClientMessage, LocalAccess, ServerMessage, Session } from '@multi-
 import type { ManagedHostRoom } from './remote-share.ts';
 import { runPublicShare } from './public-share.ts';
 import { verifyPublicHealth, verifySignalUpgrade } from './public-probe.ts';
+import { localOperator, MissingLinkedTokenError } from './local-operator.ts';
+import { buildServer } from './server.ts';
+import { readConfig } from './config.ts';
 
 const openers = vi.hoisted(() => ({
   tunl: vi.fn(async () => { throw new Error('tunl test unavailable'); }),
@@ -477,6 +480,92 @@ describe('public share', () => {
     expect(run.stop).not.toHaveBeenCalled();
     run.control.abort();
     await run.completion;
+  });
+
+  it('does not offer administrator fallback through a temporary tunnel', async () => {
+    const runHost = vi.fn(async (_host: ManagedHostRoom) => { throw new MissingLinkedTokenError(); });
+    const run = harness({ runHost });
+    await run.published.promise;
+    const entry = new URL(run.ready.mock.calls[0][2]);
+    const token = new URLSearchParams(entry.hash.slice(1)).get('local');
+    const access = await (await post(entry.origin, '/api/local-access', { token })).json() as LocalAccess;
+    const session = await (await post(entry.origin, '/api/rooms', { name: '共享者' })).json() as Session;
+    const browser = await connect(entry.origin, entry.origin, session, access.accessToken);
+    browser.send({ type: 'native_start' });
+    await expect.poll(() => browser.events.at(-1)).toMatchObject({ type: 'native_status', phase: 'idle', error: expect.stringContaining('临时隧道') });
+    expect(browser.events.every((event) => !('adminFallbackId' in event))).toBe(true);
+    expect(runHost.mock.calls[0][0].allowAdminFallback).toBeUndefined();
+    browser.send({ type: 'native_start', adminFallbackId: randomUUID() });
+    await expect.poll(() => browser.events.at(-1)).toMatchObject({ error: expect.stringContaining('已失效') });
+    expect(runHost).toHaveBeenCalledOnce();
+    run.control.abort();
+    await run.completion;
+  });
+
+  it('requires a fresh, single-use confirmation from the original local connection', async () => {
+    const runHost = vi.fn(async (host: ManagedHostRoom) => {
+      if (!host.allowAdminFallback) throw new MissingLinkedTokenError();
+      host.ready(true);
+      await new Promise<void>((resolve) => host.signal.addEventListener('abort', () => resolve(), { once: true }));
+    });
+    const operator = localOperator(runHost, () => publicOrigin, true);
+    const { app } = await buildServer(readConfig({ REMOTE_CONTROL: '1', PUBLIC_ORIGINS: publicOrigin }, false), undefined, undefined, operator.config);
+    const regular = await app.listen({ host: '127.0.0.1', port: 0 });
+    try {
+      await operator.listen(app.server);
+      const entry = new URL(operator.entryURL());
+      const local = entry.origin;
+      const token = new URLSearchParams(entry.hash.slice(1)).get('local');
+      const access = await (await post(local, '/api/local-access', { token })).json() as LocalAccess;
+      const owner = await (await post(local, '/api/rooms', { name: '共享者' })).json() as Session;
+      const viewer = await (await post(regular, `/api/rooms/${owner.roomId}/join`,
+        { name: '访客', inviteToken: owner.inviteToken }, publicOrigin)).json() as Session;
+      let browser = await connect(local, local, owner, access.accessToken);
+      const guest = await connect(regular, publicOrigin, viewer, access.accessToken);
+      const latestStatus = () => browser.events.filter((event) => event.type === 'native_status').at(-1);
+      const offer = async () => {
+        const previous = latestStatus()?.adminFallbackId;
+        browser.send({ type: 'native_start' });
+        await expect.poll(() => latestStatus()?.adminFallbackId).toEqual(expect.any(String));
+        const id = latestStatus()!.adminFallbackId!;
+        expect(id).not.toBe(previous);
+        return id;
+      };
+      const sendConfirmation = (adminFallbackId: string) => browser.send({ type: 'native_start', adminFallbackId });
+      const cancelled = await offer();
+      expect(runHost).toHaveBeenCalledTimes(1);
+      guest.send({ type: 'native_start', adminFallbackId: cancelled });
+      guest.send({ type: 'chat', text: '访客未获得本机权限' });
+      await expect.poll(() => browser.events.some(({ type }) => type === 'chat')).toBe(true);
+      expect(guest.events.every(({ type }) => type !== 'native_status')).toBe(true);
+      expect(runHost).toHaveBeenCalledTimes(1);
+      browser.send({ type: 'native_stop' });
+      await expect.poll(() => latestStatus()?.adminFallbackId).toBeUndefined();
+      sendConfirmation(cancelled);
+      await expect.poll(() => latestStatus()?.error).toContain('已失效');
+      expect(runHost).toHaveBeenCalledTimes(1);
+
+      const stale = await offer();
+      browser = await connect(local, local, owner, access.accessToken);
+      sendConfirmation(stale);
+      await expect.poll(() => latestStatus()?.error).toContain('已失效');
+      expect(runHost).toHaveBeenCalledTimes(2);
+
+      const accepted = await offer();
+      sendConfirmation(accepted);
+      await expect.poll(() => latestStatus()?.administrator).toBe(true);
+      expect(runHost).toHaveBeenCalledTimes(4);
+      expect(runHost.mock.calls.map(([host]) => host.allowAdminFallback)).toEqual([undefined, undefined, undefined, true]);
+      sendConfirmation(accepted);
+      await expect.poll(() => latestStatus()?.error).toContain('已失效');
+      expect(runHost).toHaveBeenCalledTimes(4);
+      browser.send({ type: 'native_stop' });
+      await expect.poll(latestStatus).toEqual({ type: 'native_status', phase: 'idle' });
+      expect(runHost.mock.calls[3][0].signal.aborted).toBe(true);
+    } finally {
+      for (const socket of app.websocketServer.clients) socket.terminate();
+      await Promise.all([app.close(), operator.close()]);
+    }
   });
 
   it('closes the local service if the tunnel exits unexpectedly', async () => {

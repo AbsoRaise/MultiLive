@@ -7,7 +7,7 @@ import type { Session } from '@multi-live/protocol';
 import { readConfig } from './config.ts';
 import { buildServer } from './server.ts';
 import { isAbsolute } from 'node:path';
-import { localOperator } from './local-operator.ts';
+import { localOperator, MissingLinkedTokenError } from './local-operator.ts';
 export { publicRemoteOrigin, readRemoteOptions } from './share-options.ts';
 
 export function resolveHost() {
@@ -26,11 +26,12 @@ export type ManagedHostRoom = {
   publicOrigin?: string;
   session: Session;
   attached?: true;
+  allowAdminFallback?: true;
   signal: AbortSignal;
-  ready: () => void;
+  ready: (administrator?: true) => void;
 };
 
-export async function runManagedHost(executable: string, { signalOrigin, publicOrigin, session, attached, signal, ready }: ManagedHostRoom) {
+export async function runManagedHost(executable: string, { signalOrigin, publicOrigin, session, attached, allowAdminFallback, signal, ready }: ManagedHostRoom) {
   if (signal.aborted) return;
   const child = spawn(executable, ['--managed'], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
   const lines = createInterface({ input: child.stdout });
@@ -57,9 +58,20 @@ export async function runManagedHost(executable: string, { signalOrigin, publicO
         else resolve();
       });
       lines.on('line', (line) => {
-        if (line !== 'ready' || published || failure || signal.aborted) return;
+        if (published || failure || signal.aborted) return;
+        if (line === 'missing-linked-token') {
+          failure = new MissingLinkedTokenError('Windows 未提供普通权限关联令牌。');
+          shutdown();
+          return;
+        }
+        if (line === 'ready-administrator' && !(attached && allowAdminFallback)) {
+          failure = new Error('未经本机确认，拒绝以管理员权限共享。');
+          shutdown();
+          return;
+        }
+        if (line !== 'ready' && line !== 'ready-administrator') return;
         try {
-          ready();
+          ready(line === 'ready-administrator' ? true : undefined);
           published = true;
         } catch (error) {
           failure = new Error('无法完成 Windows Host 启动。', { cause: error });
@@ -67,7 +79,7 @@ export async function runManagedHost(executable: string, { signalOrigin, publicO
         }
       });
       if (signal.aborted) shutdown();
-      else child.stdin.write(`${JSON.stringify({ origin: signalOrigin, publicOrigin, attached, roomId: session.roomId,
+      else child.stdin.write(`${JSON.stringify({ origin: signalOrigin, publicOrigin, attached, allowAdminFallback, roomId: session.roomId,
         memberId: session.memberId, sessionToken: session.sessionToken })}\n`);
     });
   } finally {
@@ -87,7 +99,7 @@ export async function runRemoteShare({ publicOrigin, staticRoot, signal, ready }
   const executable = resolveHost();
   const config = readConfig({ ...process.env, REMOTE_CONTROL: '1', PUBLIC_ORIGINS: publicOrigin }, false);
   let origin = publicOrigin;
-  const operator = localOperator((room) => runManagedHost(executable, room), () => origin);
+  const operator = localOperator((room) => runManagedHost(executable, room), () => origin, true);
   const { app } = await buildServer({ ...config, allowsOrigin: (value) => value === origin }, staticRoot, undefined, operator.config);
   try {
     const address = await app.listen({ host: '127.0.0.1', port: config.port });
