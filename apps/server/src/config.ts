@@ -55,6 +55,4 @@ export function readConfig(env: NodeJS.ProcessEnv, development: boolean) {
   };
 }
 
-export type ServerConfig = ReturnType<typeof readConfig> & {
-  isManagedHostOrigin?: (origin: string) => boolean;
-};
+export type ServerConfig = ReturnType<typeof readConfig>;

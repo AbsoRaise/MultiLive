@@ -24,6 +24,7 @@ import (
 )
 
 const windowTitle = "MultiLive 本机远程协助"
+const managedWorkerArg = "--managed-worker"
 
 func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
@@ -35,13 +36,65 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, input io.Reader, output, diagnostics io.Writer) error {
+	worker := len(args) > 0 && args[0] == managedWorkerArg
+	if worker {
+		args = args[1:]
+	}
 	flags := flag.NewFlagSet("multilive-host", flag.ContinueOnError)
 	flags.SetOutput(diagnostics)
-	managed := flags.Bool("managed", false, "由 MultiLive 启动器提供本地会话")
+	managedFlag := flags.Bool("managed", false, "由 MultiLive 启动器提供本地会话")
 	encoder := flags.String("ffmpeg", "", "可信 FFmpeg 可执行文件的绝对路径")
 	if err := flags.Parse(args); errors.Is(err, flag.ErrHelp) { return nil } else if err != nil { return err }
 	if flags.NArg() != 0 { return errors.New("独立加入时请在终端提示后粘贴邀请链接，不要把邀请作为命令参数") }
-	if err := checkHostDesktop(runtime.GOOS, runtime.GOARCH, control.CheckDesktop); err != nil {
+	managed := *managedFlag || worker
+	if *managedFlag && !worker && runtime.GOOS == "windows" && runtime.GOARCH == "amd64" {
+		if handled, err := launchManagedIfElevated(ctx, *encoder); handled {
+			return err
+		}
+	}
+	if !worker {
+		if err := checkHostDesktop(runtime.GOOS, runtime.GOARCH, control.CheckDesktop); err != nil {
+			return err
+		}
+	}
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reader := bufio.NewReaderSize(input, 4096)
+	var credentials session.Credentials
+	var invite session.Invite
+	var publicOrigin string
+	var attached bool
+	if managed {
+		// The elevated launcher releases this input only after binding the worker to its job.
+		var launch struct {
+			session.Credentials
+			PublicOrigin string `json:"publicOrigin"`
+			Attached     bool   `json:"attached"`
+		}
+		line, err := readLine(reader)
+		if err != nil || json.Unmarshal([]byte(line), &launch) != nil || launch.Credentials.Validate() != nil {
+			return errors.New("启动器未提供有效的本机房间会话")
+		}
+		credentials = launch.Credentials
+		attached = launch.Attached
+		publicOrigin, err = managedPublicOrigin(launch.PublicOrigin)
+		if err != nil {
+			return err
+		}
+		go func(){
+			// The parent holds stdin open while this room is running.
+			_, _ = reader.ReadByte()
+			cancel()
+		}()
+	}
+
+	if worker {
+		if err := checkHostDesktop(runtime.GOOS, runtime.GOARCH, control.CheckDesktop); err != nil {
+			return err
+		}
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 
@@ -54,32 +107,7 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 	sink, err := control.NewWindowsSink(display.X, display.Y, display.Width, display.Height)
 	if err != nil { return errors.New("本机桌面无法初始化输入执行端") }
 
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	reader := bufio.NewReaderSize(input, 4096)
-	var credentials session.Credentials
-	var invite session.Invite
-	var publicOrigin string
-	if *managed {
-		var launch struct {
-			session.Credentials
-			PublicOrigin string `json:"publicOrigin"`
-		}
-		line, err := readLine(reader)
-		if err != nil || json.Unmarshal([]byte(line), &launch) != nil || launch.Credentials.Validate() != nil {
-			return errors.New("启动器未提供有效的本机房间会话")
-		}
-		credentials = launch.Credentials
-		publicOrigin, err = managedPublicOrigin(launch.PublicOrigin)
-		if err != nil {
-			return err
-		}
-		go func(){
-			// The parent holds stdin open while this room is running.
-			_, _ = reader.ReadByte()
-			cancel()
-		}()
-	} else {
+	if !managed {
 		fmt.Fprintln(diagnostics, "请粘贴受信任的 MultiLive 房间邀请链接并按 Enter。")
 		line, err := readLine(reader)
 		if err != nil { return errors.New("未读取到有效邀请") }
@@ -88,44 +116,77 @@ func run(ctx context.Context, args []string, input io.Reader, output, diagnostic
 		credentials.Origin = invite.Origin
 	}
 
-	roomSite := credentials.Origin
-	if publicOrigin != "" {
-		roomSite = publicOrigin + "（临时公网入口）"
-	}
-	prompt := fmt.Sprintf("房间站点：%s\n共享来源：本机主显示器（%d×%d）\n\n允许成员请求控制，但每次仍须在这台电脑确认。主屏画面会发送给房间成员，远端键鼠可能切换应用。\n\n开始共享并接受控制申请？", roomSite, display.Width, display.Height)
-	if ctx.Err() != nil { return ctx.Err() }
-	if !control.Confirm(windowTitle, prompt) { return errors.New("本机未同意共享和控制申请") }
-	if ctx.Err() != nil { return ctx.Err() }
-	if current, err := capture.Primary(); err != nil || current != display { return errors.New("主显示器已变更；请重新启动并确认") }
-	operator, err := panel.Start(cancel)
-	if err != nil { return errors.New("无法启动本机管理页") }
-	defer operator.Close()
-	if err := openPanel(operator.URL()); err != nil { return errors.New("无法打开本机管理页，请检查默认浏览器") }
-	wait, stopWaiting := context.WithTimeout(ctx, 20*time.Second)
-	err = operator.Wait(wait)
-	stopWaiting()
-	if err != nil { return errors.New("本机管理页未连接，未开启共享") }
-	if !*managed {
-		credentials, err = session.Join(ctx, invite, "Windows 共享端")
-		if err != nil { return err }
-	}
-	sourceID, err := uuid.NewRandom()
-	if err != nil { return errors.New("无法创建共享会话标识") }
-	return session.Run(ctx, session.Options{
-		Credentials: credentials, SourceID: sourceID.String(), Manager: control.New(sink),
+	options := session.Options{
+		Attached: attached,
+		Manager:  control.New(sink),
 		Capture: func(ctx context.Context, send func([]byte, time.Duration) error) error {
 			return capture.Stream(ctx, path, display, send)
 		},
-		Approve: func(label string) bool {
-			return control.Confirm(windowTitle, fmt.Sprintf("房间站点：%s\n请求者昵称：%s（未经身份验证）\n请求来源：本机主显示器\n\n只同意你认识的观众。允许本次键鼠控制？", roomSite, label))
-		},
-		Indicator: operator.Indicator,
 		DesktopOK: control.DesktopAvailable, EmergencyStop: control.EmergencyPressed,
-		Ready: func(){
+	}
+	var operator *panel.Panel
+	if !attached {
+		roomSite := credentials.Origin
+		if publicOrigin != "" {
+			roomSite = publicOrigin + "（临时公网入口）"
+		}
+		prompt := fmt.Sprintf("房间站点：%s\n共享来源：本机主显示器（%d×%d）\n\n允许成员请求控制，但每次仍须在这台电脑确认。主屏画面会发送给房间成员，远端键鼠可能切换应用。\n\n开始共享并接受控制申请？", roomSite, display.Width, display.Height)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !control.Confirm(windowTitle, prompt) {
+			return errors.New("本机未同意共享和控制申请")
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if current, err := capture.Primary(); err != nil || current != display {
+			return errors.New("主显示器已变更；请重新启动并确认")
+		}
+		operator, err = panel.Start(cancel)
+		if err != nil {
+			return errors.New("无法启动本机管理页")
+		}
+		defer operator.Close()
+		if err := openPanel(operator.URL(), worker); err != nil {
+			return errors.New("无法打开本机管理页，请检查默认浏览器")
+		}
+		wait, stopWaiting := context.WithTimeout(ctx, 20*time.Second)
+		err = operator.Wait(wait)
+		stopWaiting()
+		if err != nil {
+			return errors.New("本机管理页未连接，未开启共享")
+		}
+		options.Approve = func(label string) bool {
+			return control.Confirm(windowTitle, fmt.Sprintf("房间站点：%s\n请求者昵称：%s（未经身份验证）\n请求来源：本机主显示器\n\n只同意你认识的观众。允许本次键鼠控制？", roomSite, label))
+		}
+		options.Indicator = operator.Indicator
+	}
+	if !managed {
+		credentials, err = session.Join(ctx, invite, "Windows 共享端")
+		if err != nil {
+			return err
+		}
+	}
+	sourceID, err := uuid.NewRandom()
+	if err != nil {
+		return errors.New("无法创建共享会话标识")
+	}
+	options.Credentials, options.SourceID = credentials, sourceID.String()
+	options.Ready = func() {
+		if operator != nil {
 			operator.Ready()
-			if *managed { fmt.Fprintln(output, "ready") } else { fmt.Fprintln(output, "已加入房间并共享主显示器，Ctrl+C 结束共享。") }
-		},
-	})
+		}
+		if worker {
+			fmt.Fprintln(diagnostics, "Windows Host 正以普通权限运行。")
+		}
+		if managed {
+			fmt.Fprintln(output, "ready")
+		} else {
+			fmt.Fprintln(output, "已加入房间并共享主显示器，Ctrl+C 结束共享。")
+		}
+	}
+	return session.Run(ctx, options)
 }
 
 func checkHostDesktop(goos, goarch string, check func() error) error {
@@ -147,10 +208,11 @@ func managedPublicOrigin(raw string) (string, error) {
 	return origin, nil
 }
 
-func openPanel(url string) error {
+func openPanel(url string, worker bool) error {
 	root := os.Getenv("SystemRoot")
 	if !filepath.IsAbs(root) { return errors.New("Windows system directory unavailable") }
 	cmd := exec.Command(filepath.Join(root, "System32", "rundll32.exe"), "url.dll,FileProtocolHandler", url)
+	if worker { configureManagedPanel(cmd) }
 	if err := cmd.Start(); err != nil { return err }
 	go func() { _ = cmd.Wait() }()
 	return nil

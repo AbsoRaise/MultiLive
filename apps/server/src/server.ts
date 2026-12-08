@@ -5,8 +5,9 @@ import Fastify from 'fastify';
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import type { RawData, WebSocket } from 'ws';
 import { CHAT_HISTORY_LIMIT, clientMessage, createBody, joinBody } from '@multi-live/protocol';
-import type { ChatMessage, IceServer, Member, Quality, QualityReason, RemoteControl, ServerMessage, Session, ShareTier } from '@multi-live/protocol';
+import type { ChatMessage, IceServer, Member, NativeStatus, Quality, QualityReason, RemoteControl, ServerMessage, Session, ShareTier } from '@multi-live/protocol';
 import type { ServerConfig } from '#config';
+import type { LocalOperator } from './local-operator.ts';
 
 const MAX_ROOMS = 256;
 const MAX_MEMBERS = 8;
@@ -36,17 +37,28 @@ type Share = {
   }>;
 };
 
+type Connection = { id: string; socket: WebSocket };
+type OperatorRequest = { requestId: string; memberId: string; connectionId: string; name: string; expires: number };
+type NativePublication = {
+  sessionToken: string;
+  abort: AbortController;
+  connection?: Connection;
+  pending?: OperatorRequest;
+  controller?: OperatorRequest;
+  requestTimer?: NodeJS.Timeout;
+};
+
 type RoomMember = {
   id: string;
   name: string;
   sessionToken: string;
   share: Share | null;
-  connection?: { id: string; socket: WebSocket };
+  connection?: Connection;
+  native?: NativePublication;
   expiry?: NodeJS.Timeout;
   lastChatAt?: number;
   lastControlAt?: number;
   nativeHost?: true;
-  managedHostOnly?: boolean;
 };
 
 type Room = {
@@ -90,21 +102,33 @@ function membersOf(room: Room): Member[] {
     shareTier: member.share?.tier ?? null,
     shareOrder: member.share?.order ?? null,
     connectionId: member.connection?.id ?? null,
-    ...(member.nativeHost && { nativeHost: true as const }),
+    ...((member.nativeHost || (member.native && member.share)) && { nativeHost: true as const }),
+    ...(member.native?.connection && { nativeConnectionId: member.native.connection.id }),
     ...(member.share?.remoteControl && { remoteControl: member.share.remoteControl }),
   }));
 }
 
-function broadcastMembers(room: Room, welcome?: { socket: WebSocket; iceServers: IceServer[]; tunnelMinutes?: number }) {
+function broadcastMembers(room: Room, welcome?: { socket: WebSocket; iceServers: IceServer[]; tunnelMinutes?: number; nativeAvailable?: true }) {
   const version = ++room.version;
   const members = membersOf(room);
   const message: ServerMessage = { type: 'members', version, members };
   if (welcome) {
-    send(welcome.socket, { type: 'welcome', version, members, iceServers: welcome.iceServers, chat: room.chat, tunnelMinutes: welcome.tunnelMinutes });
+    send(welcome.socket, { type: 'welcome', version, members, iceServers: welcome.iceServers, chat: room.chat,
+      tunnelMinutes: welcome.tunnelMinutes, nativeAvailable: welcome.nativeAvailable });
   }
-  for (const { connection } of room.members.values()) {
+  for (const { connection, native } of room.members.values()) {
     if (connection) send(connection.socket, message);
+    if (native?.connection) send(native.connection.socket, message);
   }
+}
+
+function shareConnection(member: RoomMember | undefined) {
+  return member?.native ? member.native.connection : member?.connection;
+}
+
+function findConnection(member: RoomMember | undefined, id: string) {
+  if (member?.connection?.id === id) return member.connection;
+  if (member?.native?.connection?.id === id) return member.native.connection;
 }
 
 function stopSharing(room: Room, member: RoomMember) {
@@ -134,7 +158,7 @@ function matchesToken(provided: string, expected: string): boolean {
   return token.length === secret.length && timingSafeEqual(token, secret);
 }
 
-export async function buildServer(config: ServerConfig, staticRoot?: string, healthProof?: string) {
+export async function buildServer(config: ServerConfig, staticRoot?: string, healthProof?: string, operator?: LocalOperator) {
   const app = Fastify({ bodyLimit: 4096, requestTimeout: 15_000, logger: false });
   app.server.maxConnections = 512;
   app.server.headersTimeout = 10_000;
@@ -154,15 +178,92 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     }
   }
 
+  let activeRunner: Promise<void> | undefined;
+
+  function privateOrigin(request: FastifyRequest) {
+    return operator?.isPrivate(request.raw) === true && request.headers.origin === operator.signalOrigin();
+  }
+
   function allowedOrigin(request: FastifyRequest) {
     const { origin, host } = request.headers;
-    return origin !== undefined && config.allowsOrigin(origin, `${request.protocol}://${host}`);
+    return privateOrigin(request) || (origin !== undefined && config.allowsOrigin(origin, `${request.protocol}://${host}`));
+  }
+
+  function sendNativeState(member: RoomMember, error?: string) {
+    if (!member.connection) return;
+    const native = member.native;
+    const message: NativeStatus = { type: 'native_status', phase: native ? (member.share ? 'sharing' : 'starting') : 'idle' };
+    if (native?.pending) message.request = { requestId: native.pending.requestId, name: native.pending.name };
+    if (native?.controller) message.controller = native.controller.name;
+    if (error) message.error = error;
+    send(member.connection.socket, message);
+  }
+
+  function clearPending(native: NativePublication) {
+    clearTimeout(native.requestTimer);
+    native.requestTimer = undefined;
+    native.pending = undefined;
+  }
+
+  function stopNative(room: Room, member: RoomMember, error?: string) {
+    const native = member.native;
+    if (!native) return;
+    member.native = undefined;
+    clearPending(native);
+    native.abort.abort();
+    native.connection?.socket.close(1000, 'Native source stopped');
+    stopSharing(room, member);
+    broadcastMembers(room);
+    sendNativeState(member, error);
+  }
+
+  function startNative(room: Room, member: RoomMember) {
+    if (!operator) return;
+    if (activeRunner || member.share || member.native) {
+      sendNativeState(member, '本机主屏尚不可用，请先停止当前共享后重试。');
+      return;
+    }
+    if (Array.from(room.members.values()).filter(({ share }) => share?.tier === 'standard').length >= MAX_STANDARD_SHARES) {
+      sendNativeState(member, '已有 4 路标准共享。请等一路结束后再共享本机主屏。');
+      return;
+    }
+    const native: NativePublication = { sessionToken: randomBytes(32).toString('base64url'), abort: new AbortController() };
+    member.native = native;
+    sendNativeState(member);
+    const timeout = setTimeout(() => {
+      if (member.native === native && !member.share) stopNative(room, member, '本机主屏启动超时，请检查 Windows Host 和 FFmpeg。');
+    }, 25_000).unref();
+    activeRunner = Promise.resolve().then(() => operator.runHost({
+      signalOrigin: operator.signalOrigin(),
+      session: { roomId: room.id, memberId: member.id, sessionToken: native.sessionToken },
+      attached: true, signal: native.abort.signal, ready() { clearTimeout(timeout); },
+    })).then(
+      () => { if (member.native === native) stopNative(room, member); },
+      () => { if (member.native === native) stopNative(room, member, 'Windows Host 已退出，请查看启动终端。'); },
+    ).finally(() => {
+      clearTimeout(timeout);
+      activeRunner = undefined;
+    });
+  }
+
+  function endMemberActivity(room: Room, member: RoomMember) {
+    stopNative(room, member);
+    for (const publisher of room.members.values()) {
+      const native = publisher.native;
+      if (!native) continue;
+      const pending = native.pending?.memberId === member.id;
+      const controlling = native.controller?.memberId === member.id;
+      if (pending) clearPending(native);
+      if (controlling) native.controller = undefined;
+      if (pending || controlling) sendNativeState(publisher);
+    }
+    clearMemberActivity(room, member);
   }
 
   function removeMember(room: Room, member: RoomMember) {
     clearTimeout(member.expiry);
     member.connection = undefined;
-    clearMemberActivity(room, member);
+    endMemberActivity(room, member);
     room.members.delete(member.id);
     if (room.members.size === 0) rooms.delete(room.id);
     else broadcastMembers(room);
@@ -172,14 +273,13 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     member.expiry = setTimeout(() => removeMember(room, member), duration).unref();
   }
 
-  function addMember(room: Room, name: string, nativeHost?: true, managedHostOnly = false): Session {
+  function addMember(room: Room, name: string, nativeHost?: true): Session {
     const member: RoomMember = {
       id: randomUUID(),
       name,
       sessionToken: randomBytes(32).toString('base64url'),
       share: null,
       nativeHost,
-      managedHostOnly,
     };
     room.members.set(member.id, member);
     reserveMember(room, member, JOIN_TIMEOUT_MS);
@@ -211,7 +311,15 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     return { ok: true };
   });
 
-  function createRoom(name: string, nativeHost?: true, managedHostOnly = false) {
+  if (operator) app.post<{ Body: { token?: unknown } }>('/api/local-access', async (request, reply) => {
+    if (!privateOrigin(request)) return reply.code(404).send({ message: 'Not found.' });
+    const token = request.body?.token;
+    const access = typeof token === 'string' && token.length === 43 ? operator.exchange(token) : undefined;
+    if (!access) return reply.code(403).send({ message: '本机页面入口已失效。' });
+    return reply.header('Cache-Control', 'no-store').send(access);
+  });
+
+  function createRoom(name: string) {
     if (rooms.size >= MAX_ROOMS) return;
     const room: Room = {
       id: randomUUID(),
@@ -222,7 +330,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
       members: new Map(),
     };
     rooms.set(room.id, room);
-    return { ...addMember(room, name, nativeHost, managedHostOnly), inviteToken: room.inviteToken };
+    return { ...addMember(room, name), inviteToken: room.inviteToken };
   }
 
   app.post('/api/rooms', postOptions, async (request, reply) => {
@@ -252,7 +360,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
   app.get('/api/signal', {
     websocket: true,
     async onRequest(request, reply) {
-      if (!allowedOrigin(request) && !config.isManagedHostOrigin?.(request.headers.origin ?? '')) {
+      if (!allowedOrigin(request)) {
         return reply.code(403).send({ message: 'Origin is not allowed.' });
       }
       if (app.websocketServer.clients.size >= MAX_WEBSOCKETS) {
@@ -260,16 +368,14 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
       }
     },
   }, (socket, request) => {
-    // An SSH tunnel also connects from loopback. Only a reserved Host session
-    // may use this Origin, and it still has to prove its session token.
-    const managedHostOrigin = config.isManagedHostOrigin?.(request.headers.origin ?? '') === true;
     socket.on('error', () => socket.terminate());
     if (app.websocketServer.clients.size > MAX_WEBSOCKETS) {
       socket.terminate();
       return;
     }
     sockets.set(socket, true);
-    let session: { room: Room; member: RoomMember } | undefined;
+    const onPrivateEntry = privateOrigin(request);
+    let session: { room: Room; member: RoomMember; native?: NativePublication; local?: true } | undefined;
     let rejected = false;
     let count = 0;
     let windowStart = performance.now();
@@ -286,10 +392,14 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
       clearTimeout(helloTimer);
       sockets.delete(socket);
       if (!session) return;
-      const { room, member } = session;
+      const { room, member, native } = session;
+      if (native) {
+        if (member.native === native) stopNative(room, member, '本机主屏连接已结束。');
+        return;
+      }
       if (member.connection?.socket !== socket) return;
       member.connection = undefined;
-      clearMemberActivity(room, member);
+      endMemberActivity(room, member);
       reserveMember(room, member, RECONNECT_TIMEOUT_MS);
       broadcastMembers(room);
     });
@@ -312,14 +422,28 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
       }
 
       if (!session) {
-        if (message.type !== 'hello') {
+        if (message.type !== 'hello' && message.type !== 'native_hello') {
           reject('hello_required', 'Send hello as the first message.');
           return;
         }
         const room = rooms.get(message.roomId);
+        if (message.type === 'native_hello') {
+          const member = onPrivateEntry && room && Array.from(room.members.values()).find((entry) =>
+            entry.connection && entry.native && matchesToken(message.sessionToken, entry.native.sessionToken));
+          const native = member && member.native;
+          if (!room || !member || !native || native.connection || native.abort.signal.aborted) {
+            reject('invalid_session', 'Invalid native share session.');
+            return;
+          }
+          clearTimeout(helloTimer);
+          native.connection = { id: randomUUID(), socket };
+          session = { room, member, native };
+          broadcastMembers(room, { socket, iceServers: config.iceServers(member.id), tunnelMinutes });
+          return;
+        }
         const member = room && Array.from(room.members.values()).find((entry) =>
           matchesToken(message.sessionToken, entry.sessionToken));
-        if (!room || !member || Boolean(member.managedHostOnly) !== managedHostOrigin) {
+        if (!room || !member) {
           reject('invalid_session', 'Invalid room session.');
           return;
         }
@@ -328,19 +452,23 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
         clearTimeout(member.expiry);
         member.expiry = undefined;
         const previous = member.connection?.socket;
-        clearMemberActivity(room, member);
+        endMemberActivity(room, member);
+        const local = onPrivateEntry && !member.nativeHost && operator?.verify(message.localAccess) ? true : undefined;
         member.connection = { id: randomUUID(), socket };
-        session = { room, member };
+        session = { room, member, local };
         previous?.close(4001, 'Session replaced');
-        broadcastMembers(room, { socket, iceServers: config.iceServers(member.id), tunnelMinutes });
+        broadcastMembers(room, { socket, iceServers: config.iceServers(member.id), tunnelMinutes, nativeAvailable: local });
+        if (local) sendNativeState(member);
         return;
       }
 
-      const { room, member } = session;
-      const connection = member.connection;
-      if (connection?.socket !== socket) return;
+      const { room, member, native, local } = session;
+      const connection = native ? native.connection : member.connection;
+      if (connection?.socket !== socket || (native && member.native !== native)) return;
+      if (native && !['sharing', 'signal', 'subscription', 'control_state', 'control_result', 'operator_pending'].includes(message.type)) return;
       switch (message.type) {
         case 'hello':
+        case 'native_hello':
           reject('already_authenticated', 'This connection already has a room session.');
           break;
         case 'chat': {
@@ -357,27 +485,62 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
           }
           break;
         }
+        case 'native_start':
+          if (local) startNative(room, member);
+          break;
+        case 'native_stop':
+          if (local) stopNative(room, member);
+          break;
+        case 'native_stop_control': {
+          if (!local || !member.native?.connection) break;
+          const publication = member.native;
+          if (publication.pending) {
+            clearPending(publication);
+            sendNativeState(member);
+          }
+          send(publication.connection!.socket, { type: 'operator_stop' });
+          break;
+        }
+        case 'native_decision': {
+          const publication = member.native;
+          if (!local || !publication?.connection || publication.pending?.requestId !== message.requestId ||
+              performance.now() >= publication.pending.expires) break;
+          clearPending(publication);
+          sendNativeState(member);
+          send(publication.connection.socket, { type: 'operator_decision', requestId: message.requestId, approved: message.approved });
+          break;
+        }
         case 'sharing': {
+          if (member.native && !native) break;
           if (message.sharing === (member.share !== null)) break;
           if (message.sharing) {
             const standardShares = Array.from(room.members.values()).filter(({ share }) => share?.tier === 'standard').length;
             const tier = standardShares < MAX_STANDARD_SHARES ? 'standard' : 'overflow';
-            if (tier === 'overflow' && message.confirmedOverflow !== true) {
+            if (tier === 'overflow' && (message.confirmedOverflow !== true || native)) {
               send(socket, { type: 'error', code: 'share_confirmation_required', message: '当前已有 4 路标准共享，请确认后开始超额共享。' });
+              if (native) stopNative(room, member, '当前已有 4 路标准共享。请等一路结束后再共享本机主屏。');
               break;
             }
             member.share = { id: randomUUID(), tier, order: ++room.lastShareOrder, subscriptions: new Map() };
+          } else if (native) {
+            stopNative(room, member);
+            break;
           } else {
             stopSharing(room, member);
           }
           broadcastMembers(room);
+          if (native) sendNativeState(member);
           break;
         }
         case 'control_state': {
           const share = member.share;
-          if (!config.remoteControl || !member.nativeHost || !share || share.id !== message.shareId) break;
+          if (!config.remoteControl || (!member.nativeHost && !native) || !share || share.id !== message.shareId) break;
           const { sourceId, status } = message;
           if (share.remoteControl?.sourceId !== sourceId || status === 'disabled') share.controlRequests?.clear();
+          if (native && status !== 'busy' && native.controller) {
+            native.controller = undefined;
+            sendNativeState(member);
+          }
           if (share.remoteControl?.sourceId === sourceId && share.remoteControl.status === status) break;
           share.remoteControl = { sourceId, status };
           broadcastMembers(room);
@@ -385,17 +548,21 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
         }
         case 'control_request':
         case 'control_cancel':
-        case 'control_result': {
+        case 'control_result':
+        case 'operator_pending': {
           if (!config.remoteControl) break;
           const { type, shareId, sourceId, requestId } = message;
           const range = { shareId, sourceId, requestId };
           const target = room.members.get(message.to);
-          const dest = target?.connection;
+          const outgoing = type === 'control_result' || type === 'operator_pending';
+          const host = outgoing ? member : target;
+          const viewer = outgoing ? target : member;
+          const dest = outgoing ? target?.connection : shareConnection(target);
           const source = { from: member.id, fromConnectionId: connection.id };
-          const share = type === 'control_result' ? member.share : target?.share;
-          const host = type === 'control_result' ? member : target;
+          const share = host?.share;
           const valid = target && target !== member && dest?.id === message.toConnectionId && dest.socket.readyState === dest.socket.OPEN &&
-            share?.id === shareId && share.remoteControl?.sourceId === sourceId && host?.nativeHost;
+            share?.id === shareId && share.remoteControl?.sourceId === sourceId && (host?.native || host?.nativeHost) &&
+            !viewer?.nativeHost && (outgoing ? shareConnection(member) === connection : !native);
           if (!valid || !share || !dest || !target) {
             if (type === 'control_request') send(socket, { type: 'control_result', ...range, from: message.to,
               fromConnectionId: message.toConnectionId, status: 'unavailable' });
@@ -415,11 +582,40 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
           } else if (type === 'control_cancel') {
             const previous = requests.get(member.id);
             if (previous?.id === requestId && previous.connectionId === connection.id) requests.delete(member.id);
+            const publication = target.native;
+            if (publication?.pending?.requestId === requestId && publication.pending.memberId === member.id &&
+                publication.pending.connectionId === connection.id) {
+              clearPending(publication);
+              sendNativeState(target);
+            }
             send(dest.socket, { type, ...source, ...range });
           } else {
             const pending = requests.get(target.id);
-            if (message.status !== 'ended' && (pending?.id !== requestId || pending.connectionId !== dest.id || now >= pending.expires)) break;
+            if ((type !== 'control_result' || message.status !== 'ended') &&
+                (pending?.id !== requestId || pending.connectionId !== dest.id || now >= pending.expires)) break;
+            if (type === 'operator_pending') {
+              if (!native || native.pending || native.controller || !pending) break;
+              const request = { requestId, memberId: target.id, connectionId: dest.id, name: target.name, expires: pending.expires };
+              native.pending = request;
+              native.requestTimer = setTimeout(() => {
+                if (member.native === native && native.pending === request) {
+                  clearPending(native);
+                  sendNativeState(member);
+                }
+              }, Math.min(25_000, pending.expires - now)).unref();
+              sendNativeState(member);
+              break;
+            }
             if (pending?.id === requestId) requests.delete(target.id);
+            if (native) {
+              if (native.pending?.requestId === requestId && native.pending.memberId === target.id) clearPending(native);
+              if (message.status === 'allowed') {
+                native.controller = { requestId, memberId: target.id, connectionId: dest.id, name: target.name, expires: 0 };
+              } else if (native.controller?.requestId === requestId && native.controller.memberId === target.id) {
+                native.controller = undefined;
+              }
+              sendNativeState(member);
+            }
             send(dest.socket, { type, ...source, ...range, status: message.status });
           }
           break;
@@ -428,12 +624,13 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
         case 'subscribe':
         case 'subscription': {
           const target = room.members.get(message.to);
-          const targetConnection = target?.connection;
-          if (!target || target === member || !targetConnection || targetConnection.id !== message.toConnectionId ||
-              targetConnection.socket.readyState !== targetConnection.socket.OPEN) break;
+          const targetConnection = findConnection(target, message.toConnectionId);
+          if (!target || target === member || !targetConnection || targetConnection.socket.readyState !== targetConnection.socket.OPEN) break;
 
           const source = { from: member.id, fromConnectionId: connection.id };
           if (message.type === 'signal') {
+            if ((native || member.nativeHost) && (target.native?.connection === targetConnection || target.nativeHost)) break;
+            if (target.native?.connection === targetConnection && !target.share) break;
             send(targetConnection.socket, { type: 'signal', ...source, signal: message.signal });
             break;
           }
@@ -441,14 +638,14 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
           const { type, shareId, requestId } = message;
           if (type === 'subscribe') {
             const share = target.share;
-            if (share?.id !== shareId) break;
+            if (native || member.nativeHost || share?.id !== shareId || shareConnection(target) !== targetConnection) break;
             const latest = share.subscriptions.get(member.id);
             if (latest && requestId <= latest.requestId) break;
             share.subscriptions.set(member.id, { requestId });
             send(targetConnection.socket, { type, ...source, shareId, requestId, quality: message.quality });
           } else {
             const share = member.share;
-            if (share?.id !== shareId) break;
+            if (share?.id !== shareId || shareConnection(member) !== connection || target.connection !== targetConnection) break;
             const latest = share.subscriptions.get(target.id);
             if (latest?.requestId !== requestId) break;
             const { quality, reason } = message;
@@ -479,13 +676,14 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
   app.addHook('onClose', async () => {
     clearInterval(heartbeat);
     for (const room of rooms.values()) {
-      for (const member of room.members.values()) clearTimeout(member.expiry);
+      for (const member of room.members.values()) {
+        clearTimeout(member.expiry);
+        stopNative(room, member);
+      }
     }
+    await activeRunner;
   });
 
   if (staticRoot) await app.register(fastifyStatic, { root: staticRoot });
-  return { app, warnTunnelExpiration, createNativeRoom(name: string) {
-    const parsed = createBody.safeParse({ name });
-    return config.remoteControl && parsed.success ? createRoom(parsed.data.name, true, config.isManagedHostOrigin !== undefined) : undefined;
-  } };
+  return { app, warnTunnelExpiration };
 }

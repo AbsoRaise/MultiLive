@@ -67,27 +67,29 @@ func Join(ctx context.Context, invite Invite, name string) (Credentials, error) 
 }
 
 type member struct {
-	ID string `json:"id"`
-	Name string `json:"name"`
-	Online bool `json:"online"`
-	NativeHost bool `json:"nativeHost"`
-	ConnectionID string `json:"connectionId"`
-	ShareID string `json:"shareId"`
+	ID                 string `json:"id"`
+	Name               string `json:"name"`
+	Online             bool   `json:"online"`
+	NativeHost         bool   `json:"nativeHost"`
+	ConnectionID       string `json:"connectionId"`
+	NativeConnectionID string `json:"nativeConnectionId"`
+	ShareID            string `json:"shareId"`
 }
 
 type message struct {
-	Type string `json:"type"`
-	Code string `json:"code"`
-	Version int64 `json:"version"`
-	Members []member `json:"members"`
-	ICEServers []iceServer `json:"iceServers"`
-	From string `json:"from"`
-	FromConnectionID string `json:"fromConnectionId"`
-	ShareID string `json:"shareId"`
-	SourceID string `json:"sourceId"`
-	RequestID json.RawMessage `json:"requestId"`
-	Signal signal `json:"signal"`
-	Quality string `json:"quality"`
+	Type             string          `json:"type"`
+	Code             string          `json:"code"`
+	Version          int64           `json:"version"`
+	Members          []member        `json:"members"`
+	ICEServers       []iceServer     `json:"iceServers"`
+	From             string          `json:"from"`
+	FromConnectionID string          `json:"fromConnectionId"`
+	ShareID          string          `json:"shareId"`
+	SourceID         string          `json:"sourceId"`
+	RequestID        json.RawMessage `json:"requestId"`
+	Approved         *bool           `json:"approved"`
+	Signal           signal          `json:"signal"`
+	Quality          string          `json:"quality"`
 }
 
 type iceServer struct {

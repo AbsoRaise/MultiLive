@@ -9,6 +9,7 @@
     "dev": "concurrently -k -n api,web \"npm run dev -w @multi-live/server\" \"npm run dev -w @multi-live/web\"",
     "build": "npm run typecheck && npm run build -w @multi-live/web",
     "build:prototype": "node apps/web/build-prototype.mjs",
+    "build:installer": "node --experimental-strip-types scripts/build-installer.ts",
     "typecheck": "tsc --noEmit",
     "start": "npm run start -w @multi-live/server",
     "share": "node --experimental-strip-types scripts/share-bootstrap.ts",

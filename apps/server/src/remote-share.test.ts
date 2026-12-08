@@ -1,7 +1,7 @@
 import { EventEmitter, once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
-import { publicRemoteOrigin, readRemoteOptions, remoteInvite, runManagedHost } from './remote-share.ts';
+import { publicRemoteOrigin, readRemoteOptions, runManagedHost } from './remote-share.ts';
 
 const { spawn } = vi.hoisted(() => ({ spawn: vi.fn() }));
 vi.mock('node:child_process', () => ({ spawn }));
@@ -18,14 +18,14 @@ function managedHost() {
   const signalOrigin = 'http://127.0.0.1:3001';
   const publicOrigin = 'https://meet.example';
   const input = once(child.stdin, 'data').then(([data]) => JSON.parse(data.toString()));
-  const done = runManagedHost('host.exe', { session, signalOrigin, publicOrigin, signal: abort.signal, ready });
+  const done = runManagedHost('host.exe', { session, signalOrigin, publicOrigin, attached: true, signal: abort.signal, ready });
   return { child, abort, ready, input, done, session, signalOrigin, publicOrigin };
 }
 
 it('sends only the local session and display origin to the Host, then publishes once after ready', async () => {
   const { child, ready, input, done, session, signalOrigin, publicOrigin } = managedHost();
   expect(spawn).toHaveBeenCalledWith('host.exe', ['--managed'], expect.objectContaining({ stdio: ['pipe', 'pipe', 'inherit'] }));
-  expect(await input).toEqual({ origin: signalOrigin, publicOrigin,
+  expect(await input).toEqual({ origin: signalOrigin, publicOrigin, attached: true,
     roomId: session.roomId, memberId: session.memberId, sessionToken: session.sessionToken });
   expect(ready).not.toHaveBeenCalled();
   child.stdout.write('ready\nready\n');
@@ -66,8 +66,4 @@ describe('explicit remote host startup', () => {
     }
   });
 
-  it('never contains the local host credential or an admin action in the invite', () => {
-    const session = { roomId: room, inviteToken, sessionToken: 'do-not-expose' };
-    expect(remoteInvite('https://meet.example', session)).toBe(`https://meet.example/#invite=${room}.${inviteToken}`);
-  });
 });

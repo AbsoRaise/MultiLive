@@ -1,7 +1,9 @@
 import { CHAT_HISTORY_LIMIT, CHAT_TEXT_LIMIT, REMOTE_INPUT_CHANNEL } from '@multi-live/protocol';
 import { ControlViewer } from './remote-control';
 import type { RemoteInput } from './remote-control';
-import type { ChatMessage, ClientMessage, Member, Quality, ServerMessage, Session } from '@multi-live/protocol';
+import type { ChatMessage, ClientMessage, Member, NativeStatus, Quality, ServerMessage, Session } from '@multi-live/protocol';
+import { localAccessToken } from './features/room/local-access';
+import type { LocalOperatorAccess } from './features/room/local-access';
 import { wantedQuality } from './watch-quality';
 import type { WatchQuality } from './watch-quality';
 import { Peer } from './peer';
@@ -32,9 +34,11 @@ export type RemoteShare = Incoming & {
   active: boolean;
   diagnostic: PeerDiagnostic;
   controlReady: boolean;
-  controlPhase?: 'pending' | 'active';
+  controlPhase?: 'pending' | 'approved' | 'active';
 };
 type PeerSlot = {
+  memberId: string;
+  native: boolean;
   peer: Peer;
   health: MediaHealth;
   diagnostics: ConnectionStats;
@@ -62,11 +66,19 @@ export type RoomSnapshot = {
   pressure: boolean;
   error: string;
   tunnelMinutes?: number;
+  nativeAvailable: boolean;
+  nativeStatus: NativeStatus;
+  nativeStopping: boolean;
+  nativeDecision?: string;
 };
+const NATIVE_IDLE: NativeStatus = { type: 'native_status', phase: 'idle' };
 export const emptyRoom: RoomSnapshot = {
   online: false, members: [], shares: [], diagnostics: [], relayConfigured: false, relayOnly: false,
-  chat: [], chatError: '', pressure: false, error: '',
+  chat: [], chatError: '', pressure: false, error: '', nativeAvailable: false, nativeStatus: NATIVE_IDLE, nativeStopping: false,
 };
+
+function shareConnection(member: Member) { return member.nativeConnectionId ?? member.connectionId; }
+function browserConnection(member: Member) { return member.nativeHost && !member.nativeConnectionId ? null : member.connectionId; }
 
 export class SharingError extends Error {
   constructor(message: string, readonly needsConfirmation = false) { super(message); }
@@ -94,32 +106,53 @@ export class Room {
   private nextRequest = 0;
   private control?: ControlViewer;
   private controlTimer?: number;
+  private nativeTimer?: number;
   private admission?: { resolve: () => void; reject: (error: Error) => void; timeout: number };
 
   constructor(
     private readonly session: Session,
     private readonly notify: (state: RoomSnapshot) => void,
     private readonly revokeCapture: () => void,
+    private readonly localAccess?: LocalOperatorAccess,
   ) {}
 
   private self() { return this.snapshot.members.find((member) => member.id === this.session.memberId); }
   private hasPressure() { return this.inbound.level > 0 || this.outbound.level > 0; }
+  get nativeBusy() {
+    const self = this.self();
+    return this.snapshot.nativeStatus.phase !== 'idle' || this.snapshot.nativeStopping || Boolean(self?.nativeConnectionId || self?.nativeHost);
+  }
+
+  private incomingSlot(memberId: string) {
+    const member = this.snapshot.members.find((entry) => entry.id === memberId);
+    const connectionId = member?.shareId ? shareConnection(member) : null;
+    return connectionId ? this.peers.get(connectionId) : undefined;
+  }
+
+  private sourceSlot(memberId: string, connectionId: string) {
+    const slot = this.peers.get(connectionId);
+    return slot?.memberId === memberId ? slot : undefined;
+  }
 
   private update(update: Partial<RoomSnapshot> = {}) {
     if (this.stopped) return;
     this.snapshot = { ...this.snapshot, pressure: this.hasPressure(), ...update };
     const shares: RemoteShare[] = [];
     const diagnostics: PeerDiagnostic[] = [];
-    const sharing = Boolean(this.self()?.shareId);
+    const self = this.self();
+    const sharing = Boolean(self?.shareId && !self.nativeHost);
     for (const member of this.snapshot.members) {
       if (member.id === this.session.memberId || !member.online || (!sharing && !member.shareId)) continue;
-      const slot = this.peers.get(member.id);
+      const browserId = browserConnection(member);
+      const outgoing = sharing && browserId ? this.peers.get(browserId) : undefined;
+      const viewing = this.incomingSlot(member.id);
+      const slot = viewing ?? outgoing;
       const pc = slot?.peer.pc;
       const connected = pc?.connectionState === 'connected';
       const stats = connected ? slot?.stats ?? null : null;
-      const incoming = member.shareId === slot?.incoming?.shareId ? slot?.incoming : null;
-      const receiver = slot?.peer.remote.getVideoTracks()[0];
-      const sender = pc?.getSenders().find(({ track }) => track?.kind === 'video')?.track;
+      const incoming = viewing?.incoming ?? null;
+      const receiver = viewing?.peer.remote.getVideoTracks()[0];
+      const sender = outgoing?.peer.pc.getSenders().find(({ track }) => track?.kind === 'video')?.track;
       const active = Boolean(incoming && incoming.applied !== 'off' && receiver?.readyState === 'live' && !receiver.muted);
       const diagnostic: PeerDiagnostic = {
         member, stats,
@@ -129,24 +162,25 @@ export class Room {
           negotiationFailed: slot?.negotiationFailed,
         },
         videoStatus: connected && incoming ? receivedVideoStatus({ ...incoming, active }, stats) : null,
-        sending: sharing && slot ? slot.sent : null,
+        sending: outgoing?.sent ?? null,
         receiving: incoming ? { wanted: incoming.wanted, applied: incoming.applied, pending: incoming.pending, rejected: incoming.rejected } : null,
-        senderTrack: sharing && slot ? sender?.readyState ?? 'missing' : null,
+        senderTrack: outgoing ? sender?.readyState ?? 'missing' : null,
         receiverTrack: incoming ? receiver?.readyState === 'live' && receiver.muted ? 'muted' : receiver?.readyState ?? 'missing' : null,
         trace: slot?.peer.trace.snapshot() ?? null,
       };
       diagnostics.push(diagnostic);
-      if (slot && incoming) shares.push({ ...incoming, member, stream: slot.peer.remote, active, diagnostic,
-        controlReady: Boolean(connected && active && slot.inputChannel?.readyState === 'open'),
+      if (viewing && incoming) shares.push({ ...incoming, member, stream: viewing.peer.remote, active, diagnostic,
+        controlReady: Boolean(connected && active && incoming.wanted !== 'off' && viewing.inputChannel?.readyState === 'open'),
       });
     }
-    if (this.control) {
-      const { target, channel } = this.control;
-      const share = shares.find((entry) => entry.member.id === target.to);
-      if (!share?.controlReady || share.shareId !== target.shareId || share.member.connectionId !== target.toConnectionId ||
-          share.member.remoteControl?.sourceId !== target.sourceId || share.member.remoteControl.status === 'disabled' ||
-          this.peers.get(target.to)?.inputChannel !== channel || !this.snapshot.online) this.retireControl();
-      else share.controlPhase = this.control.active ? 'active' : 'pending';
+    const control = this.control;
+    if (control) {
+      const share = shares.find((entry) => entry.member.id === control.target.to);
+      if (share && this.controlSlot(control)) share.controlPhase = control.active ? 'active' : control.approved ? 'approved' : 'pending';
+      else {
+        this.retireControl();
+        this.snapshot.error = '共享或输入连接已变化，已停止控制。';
+      }
     }
     this.snapshot.shares = shares;
     this.snapshot.diagnostics = diagnostics;
@@ -155,18 +189,24 @@ export class Room {
 
   private send(message: ClientMessage) {
     if (this.socket?.readyState !== WebSocket.OPEN) return false;
-    this.socket.send(JSON.stringify(message));
-    return true;
+    try {
+      this.socket.send(JSON.stringify(message));
+      return true;
+    } catch { return false; }
   }
 
   connect() {
     if (this.stopped) return;
     const url = new URL('/api/signal', window.location.href);
-    url.protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const access = localAccessToken(this.localAccess, url.origin);
+    url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(url);
     this.socket = ws;
     this.sampler ??= window.setInterval(() => { void this.sampleHealth(); }, SAMPLE_MS);
-    ws.onopen = () => this.send({ type: 'hello', roomId: this.session.roomId, sessionToken: this.session.sessionToken });
+    ws.onopen = () => {
+      if (this.stopped || this.socket !== ws) return;
+      this.send({ type: 'hello', roomId: this.session.roomId, sessionToken: this.session.sessionToken, localAccess: access });
+    };
     ws.onmessage = ({ data }) => {
       if (this.stopped || this.socket !== ws) return;
       const message = JSON.parse(data as string) as ServerMessage;
@@ -175,7 +215,9 @@ export class Room {
           this.iceServers = message.iceServers;
           this.version = -1;
           this.update({
-            online: true, error: '', chat: message.chat ?? [], chatError: '', tunnelMinutes: message.tunnelMinutes,
+            online: true, error: access && !message.nativeAvailable ? '本机主屏授权已失效，可从启动器重新打开页面。' : '',
+            chat: message.chat ?? [], chatError: '', tunnelMinutes: message.tunnelMinutes,
+            nativeAvailable: message.nativeAvailable === true,
             relayOnly: new URLSearchParams(location.search).get('ice') === 'relay',
             relayConfigured: this.iceServers.some(({ urls }) => [urls].flat().some((url) => /^turns?:/i.test(url))),
           });
@@ -193,10 +235,10 @@ export class Room {
         case 'chat_error': this.update({ chatError: message.message }); break;
         case 'members': this.updateMembers(message.members, message.version); break;
         case 'signal': {
-          const slot = this.peers.get(message.from);
-          if (slot?.connectionId !== message.fromConnectionId) return;
+          const slot = this.sourceSlot(message.from, message.fromConnectionId);
+          if (!slot) return;
           void slot.peer.receive(message.signal).catch((error: unknown) => {
-            if (this.peers.get(message.from) !== slot) return;
+            if (this.peers.get(message.fromConnectionId) !== slot) return;
             slot.peer.trace.record(`处理远端媒体信令失败 · ${signalErrorName(error)}`);
             slot.negotiationFailed = true;
             this.update({ error: '有画面协商失败，可尝试重连。' });
@@ -205,13 +247,20 @@ export class Room {
         }
         case 'subscribe': this.receiveRequest(message); break;
         case 'subscription': this.receiveQuality(message); break;
+        case 'native_status': this.receiveNativeStatus(message); break;
         case 'control_result': {
-          const target = this.control?.target;
-          if (target && message.from === target.to && message.fromConnectionId === target.toConnectionId &&
-              message.shareId === target.shareId && message.sourceId === target.sourceId && message.requestId === target.requestId &&
-              message.status !== 'allowed') {
+          const control = this.control;
+          const target = control?.target;
+          if (!control || !target || message.from !== target.to || message.fromConnectionId !== target.toConnectionId ||
+              message.shareId !== target.shareId || message.sourceId !== target.sourceId || message.requestId !== target.requestId) break;
+          if (message.status === 'allowed') {
+            control.approve();
+            this.update();
+          } else {
             this.retireControl(false);
-            this.update(message.status === 'ended' ? {} : { error: message.status === 'denied' ? '共享者未批准远程控制。' : '该共享暂时不能接受控制请求。' });
+            const error = message.status === 'denied' ? '共享者未批准远程控制。'
+              : message.status === 'ended' ? '远程控制已结束。' : '该共享暂时不能接受控制请求。';
+            this.update({ error });
           }
           break;
         }
@@ -225,9 +274,12 @@ export class Room {
     ws.onclose = ({ code }) => {
       if (this.stopped || this.socket !== ws) return;
       this.finishAdmission(new SharingError('房间连接已断开，请重连后再共享。'));
+      const error = this.control || this.nativeBusy ? '房间连接已断开，本机共享或远控已停止。' : this.snapshot.error;
       this.retireControl(false);
       this.closePeers();
-      this.update({ online: false, members: [], relayConfigured: false });
+      this.clearNativeTimer();
+      this.update({ online: false, members: [], relayConfigured: false, nativeAvailable: false,
+        nativeStatus: NATIVE_IDLE, nativeStopping: false, nativeDecision: undefined, error });
       if (code === 1008 || (code >= 4000 && code < 4100)) {
         if (this.capture) this.revokeCapture();
         if (!this.snapshot.error) this.update({ error: '房间会话已失效，请退出后使用邀请链接重新加入。' });
@@ -240,20 +292,32 @@ export class Room {
   private updateMembers(members: Member[], version: number) {
     if (version <= this.version) return;
     this.version = version;
-    const previousShare = this.self()?.shareId;
+    const previous = this.self();
+    const previousBrowserShare = previous?.nativeHost ? null : previous?.shareId;
     this.snapshot = { ...this.snapshot, members };
+    this.finishNativeStop();
     const liveShares = new Set(members.map((member) => member.shareId));
     for (const id of this.preferences.keys()) if (!liveShares.has(id)) this.preferences.delete(id);
     if (this.fullscreenShare && !liveShares.has(this.fullscreenShare)) this.fullscreenShare = null;
-    const shareId = this.self()?.shareId;
-    const targets = new Map(members.filter((member) => member.id !== this.session.memberId && member.online && (shareId || member.shareId))
-      .map((member) => [member.id, member]));
-    for (const [id, slot] of this.peers) {
-      const member = targets.get(id);
-      if (!member || member.connectionId !== slot.connectionId) {
-        this.peers.delete(id);
+    const self = this.self();
+    const browserShare = self?.nativeHost ? null : self?.shareId;
+    const targets = new Map<string, { member: Member; native: boolean; shareId: string | null }>();
+    for (const member of members) {
+      if (member.id === this.session.memberId || !member.online) continue;
+      const browserId = browserConnection(member);
+      const videoId = shareConnection(member);
+      // A managed owner's browser may receive our browser share, but only its native transport sends its own video.
+      if (browserId && (browserShare || (member.shareId && !member.nativeHost))) {
+        targets.set(browserId, { member, native: false, shareId: member.nativeHost ? null : member.shareId });
+      }
+      if (videoId && member.shareId && member.nativeHost) targets.set(videoId, { member, native: true, shareId: member.shareId });
+    }
+    for (const [connectionId, slot] of this.peers) {
+      const target = targets.get(connectionId);
+      if (!target || target.member.id !== slot.memberId || target.native !== slot.native) {
+        this.peers.delete(connectionId);
         slot.peer.close();
-      } else if (previousShare && !shareId) {
+      } else if (!slot.native && previousBrowserShare && previousBrowserShare !== browserShare) {
         slot.outgoing = undefined;
         slot.sent = 'off';
         slot.decisionKey = undefined;
@@ -261,35 +325,32 @@ export class Room {
       }
     }
 
-    for (const [id, member] of targets) {
-      const slot = this.peers.get(id) ?? this.createPeer(member);
+    for (const [connectionId, { member, native, shareId }] of targets) {
+      const slot = this.peers.get(connectionId) ?? this.createPeer(member.id, connectionId, native);
       if (!slot) continue;
-      if ((slot.incoming?.shareId ?? null) !== member.shareId) {
-        slot.incoming = member.shareId ? {
-          shareId: member.shareId, wanted: 'off', applied: 'off', pending: false, rejected: false,
-        } : null;
+      if ((slot.incoming?.shareId ?? null) !== shareId) {
+        slot.incoming = shareId ? { shareId, wanted: 'off', applied: 'off', pending: false, rejected: false } : null;
         slot.requested = null;
       }
     }
     this.reconcileQuality();
-    if (shareId && !previousShare) this.finishAdmission();
+    if (browserShare && !previousBrowserShare) this.finishAdmission();
     this.refreshIncoming();
     this.refreshOutgoing();
     this.update();
   }
 
-  private createPeer(member: Member): PeerSlot | undefined {
-    const { id, connectionId } = member;
-    if (!connectionId || !window.RTCPeerConnection) return;
+  private createPeer(id: string, connectionId: string, native: boolean): PeerSlot | undefined {
+    if (!window.RTCPeerConnection) return;
     try {
       const peer = new Peer(
         { iceServers: this.iceServers, iceTransportPolicy: this.snapshot.relayOnly ? 'relay' : 'all' },
-        !member.nativeHost && this.session.memberId < id,
+        !native && this.session.memberId < id,
         () => this.self()?.shareId ? this.capture : null,
         (signal) => this.send({ type: 'signal', to: id, toConnectionId: connectionId, signal }),
         () => {
-          const slot = this.peers.get(id);
-          if (slot?.connectionId !== connectionId) return;
+          const slot = this.sourceSlot(id, connectionId);
+          if (!slot || slot.peer !== peer) return;
           if (slot.peer.state === 'connected') slot.negotiationFailed = false;
           else {
             slot.stats = null;
@@ -300,18 +361,18 @@ export class Room {
           this.update();
         },
         () => {
-          const slot = this.peers.get(id);
-          if (slot?.connectionId !== connectionId) return;
+          const slot = this.sourceSlot(id, connectionId);
+          if (!slot || slot.peer !== peer) return;
           slot.negotiationFailed = true;
           this.update({ error: '有画面暂时无法连接。' });
         },
-        member.nativeHost ? (channel) => this.attachInputChannel(id, connectionId, channel) : undefined,
+        native ? (channel) => this.attachInputChannel(id, connectionId, channel) : undefined,
       );
       const slot: PeerSlot = {
-        peer, health: new MediaHealth(), diagnostics: new ConnectionStats(), stats: null,
+        memberId: id, native, peer, health: new MediaHealth(), diagnostics: new ConnectionStats(), stats: null,
         connectionId, incoming: null, requested: null, sent: 'off', applying: false,
       };
-      this.peers.set(id, slot);
+      this.peers.set(connectionId, slot);
       return slot;
     } catch {
       this.update({ error: '浏览器无法启动画面连接，请检查 WebRTC 配置。' });
@@ -319,8 +380,8 @@ export class Room {
   }
 
   private attachInputChannel(id: string, connectionId: string, channel: RTCDataChannel) {
-    const slot = this.peers.get(id);
-    if (slot?.connectionId !== connectionId || channel.label !== REMOTE_INPUT_CHANNEL ||
+    const slot = this.sourceSlot(id, connectionId);
+    if (!slot?.native || channel.label !== REMOTE_INPUT_CHANNEL ||
         !channel.ordered || channel.maxRetransmits !== null || channel.maxPacketLifeTime !== null ||
         (slot.inputChannel && slot.inputChannel.readyState !== 'closed')) {
       channel.close();
@@ -328,9 +389,9 @@ export class Room {
     }
     slot.inputChannel = channel;
     channel.addEventListener('message', ({ data }) => {
-      if (this.control?.receive(channel, data)) {
-        this.control.send({ type: 'heartbeat' });
-        this.update();
+      const control = this.control;
+      if (control && this.controlSlot(control) === slot && control.receive(channel, data)) {
+        if (this.sendControlInput(id, control.target.shareId, { type: 'heartbeat' })) this.update();
       }
     });
     channel.addEventListener('open', () => this.update());
@@ -342,31 +403,59 @@ export class Room {
     this.update();
   }
 
+  private controlSlot(control: ControlViewer) {
+    const { target, channel } = control;
+    const member = this.snapshot.members.find(({ id }) => id === target.to);
+    const slot = this.sourceSlot(target.to, target.toConnectionId);
+    if (this.snapshot.online && member?.online && member.shareId === target.shareId && shareConnection(member) === target.toConnectionId &&
+        member.remoteControl?.sourceId === target.sourceId && member.remoteControl.status !== 'disabled' &&
+        slot?.native && slot.peer.state === 'connected' && slot.inputChannel === channel && channel.readyState === 'open' &&
+        slot.incoming?.shareId === target.shareId && slot.incoming.wanted !== 'off' && slot.incoming.applied !== 'off' &&
+        slot.peer.remote.getVideoTracks()[0]?.readyState === 'live') return slot;
+    return undefined;
+  }
+
   requestControl(memberId: string, shareId: string) {
     const share = this.snapshot.shares.find((entry) => entry.member.id === memberId && entry.shareId === shareId);
-    const slot = this.peers.get(memberId);
+    const slot = this.incomingSlot(memberId);
     const channel = slot?.inputChannel;
-    if (this.control || !share?.controlReady || !slot || !channel || !globalThis.crypto?.randomUUID ||
-        share.member.remoteControl?.status !== 'available') return false;
+    if (this.control || !share?.controlReady || !slot || !channel || share.member.remoteControl?.status !== 'available') return false;
+    if (!globalThis.crypto?.randomUUID) {
+      this.update({ error: '当前环境无法安全地申请远控，请通过 HTTPS 或本机地址打开房间。' });
+      return false;
+    }
     const target = { to: memberId, toConnectionId: slot.connectionId, shareId,
       sourceId: share.member.remoteControl.sourceId, requestId: crypto.randomUUID() };
-    if (!this.send({ type: 'control_request', ...target })) return false;
+    if (!this.send({ type: 'control_request', ...target })) {
+      this.update({ error: '房间未连接，未能发出控制请求。' });
+      return false;
+    }
     this.control = new ControlViewer(target, channel, performance.now());
     this.controlTimer = window.setInterval(() => {
       const control = this.control;
       if (!control) return;
       if (control.expired(performance.now())) {
+        const error = control.approved ? '共享者已同意，但未收到输入授权。可重新申请。' : '控制请求已超时，可重新申请。';
         this.retireControl();
-        this.update({ error: '控制请求已超时，可重新申请。' });
+        this.update({ error });
       } else if (control.active) this.sendControlInput(memberId, shareId, { type: 'heartbeat' });
     }, 500);
-    this.update();
+    this.update({ error: '' });
     return true;
   }
 
   sendControlInput(memberId: string, shareId: string, event: RemoteInput) {
     const control = this.control;
     if (!control?.active || control.target.to !== memberId || control.target.shareId !== shareId) return false;
+    const slot = this.controlSlot(control);
+    if (!slot) {
+      this.update(); // Retires control if its connection, source, or channel has changed.
+      return false;
+    }
+    // A brief video mute does not invalidate an open input channel. Don't send new actions blindly,
+    // but continue heartbeats and release keys or buttons already held by the visitor.
+    const release = (event.type === 'button' || event.type === 'key') && !event.down;
+    if (slot.peer.remote.getVideoTracks()[0]?.muted && event.type !== 'heartbeat' && !release) return false;
     if (control.send(event)) return true;
     this.retireControl();
     this.update({ error: '输入连接不稳定，已停止控制。' });
@@ -375,8 +464,9 @@ export class Room {
 
   endControl(memberId: string, shareId: string) {
     if (this.control?.target.to !== memberId || this.control.target.shareId !== shareId) return;
+    const active = this.control.active;
     this.retireControl();
-    this.update();
+    this.update({ error: active ? '已停止远程控制。' : '已取消控制请求。' });
   }
 
   private retireControl(notifyHost = true) {
@@ -392,14 +482,14 @@ export class Room {
   private refreshIncoming(forceId?: string) {
     const flows: Flow[] = [];
     for (const member of this.snapshot.members) {
-      const slot = this.peers.get(member.id);
+      const slot = this.incomingSlot(member.id);
       const incoming = slot?.incoming;
       if (!incoming || !member.shareTier || slot?.peer.state !== 'connected') continue;
       flows.push({ id: member.id, tier: member.shareTier, order: member.shareOrder ?? 0, wanted: incoming.wanted, current: incoming.applied });
     }
     const decisions = allocateQuality(flows, this.inbound.level, DEFAULT_BUDGET.inbound, { probe: this.inbound.probe });
     for (const [id, decision] of decisions) {
-      const slot = this.peers.get(id)!;
+      const slot = this.incomingSlot(id)!;
       const incoming = slot.incoming!;
       incoming.restriction = decision.reason;
       const last = slot.requested?.quality ?? 'off';
@@ -424,14 +514,14 @@ export class Room {
       return online && shareId && (shareTier === 'standard' || preference === 'hd' || preference === 'preview');
     }).length;
     for (const member of members) {
-      const incoming = this.peers.get(member.id)?.incoming;
+      const incoming = this.incomingSlot(member.id)?.incoming;
       if (!incoming || !member.shareTier) continue;
       incoming.wanted = wantedQuality(member.shareTier, shareCount, this.preferences.get(incoming.shareId), this.fullscreenShare === incoming.shareId);
     }
   }
 
   setQuality(id: string, quality: WatchQuality) {
-    const incoming = this.peers.get(id)?.incoming;
+    const incoming = this.incomingSlot(id)?.incoming;
     if (!incoming) return;
     const retrying = incoming.wanted === quality && incoming.rejected;
     this.preferences.set(incoming.shareId, quality);
@@ -459,9 +549,9 @@ export class Room {
   }
 
   private receiveRequest(message: Extract<ServerMessage, { type: 'subscribe' }>) {
-    const slot = this.peers.get(message.from);
-    if (this.self()?.shareId !== message.shareId || slot?.connectionId !== message.fromConnectionId ||
-        this.snapshot.members.some((member) => member.id === message.from && member.nativeHost)) return;
+    const slot = this.sourceSlot(message.from, message.fromConnectionId);
+    const local = this.self();
+    if (!slot || slot.native || local?.nativeHost || local?.shareId !== message.shareId) return;
     if (slot.outgoing?.shareId === message.shareId && slot.outgoing.requestId >= message.requestId) return;
     slot.outgoing = { shareId: message.shareId, requestId: message.requestId, quality: message.quality };
     slot.peer.trace.record(`已收到画质申请 · ${message.quality}`);
@@ -470,12 +560,12 @@ export class Room {
 
   private refreshOutgoing() {
     const local = this.self();
-    if (!this.capture || !local?.shareId || !local.shareTier || this.stopped) return;
+    if (!this.capture || !local?.shareId || local.nativeHost || !local.shareTier || this.stopped) return;
     const flows: Flow[] = [];
-    for (const [id, slot] of this.peers) {
+    for (const [connectionId, slot] of this.peers) {
       const request = slot.outgoing;
-      if (!request || request.shareId !== local.shareId || slot.peer.state !== 'connected') continue;
-      flows.push({ id, tier: local.shareTier, order: request.requestId, wanted: request.quality, current: slot.sent });
+      if (slot.native || !request || request.shareId !== local.shareId || slot.peer.state !== 'connected') continue;
+      flows.push({ id: connectionId, tier: local.shareTier, order: request.requestId, wanted: request.quality, current: slot.sent });
     }
     const decisions = allocateQuality(flows, this.outbound.level, DEFAULT_BUDGET.outbound,
       { probe: this.outbound.probe, pauseAllOverflow: true });
@@ -495,7 +585,7 @@ export class Room {
         if (this.peers.get(id) !== slot || this.self()?.shareId !== request.shareId) return;
         if (applied !== null) slot.sent = applied;
         if (slot.outgoing === request) {
-          const sent = this.send({ type: 'subscription', to: id, toConnectionId: slot.connectionId, shareId: request.shareId,
+          const sent = this.send({ type: 'subscription', to: slot.memberId, toConnectionId: slot.connectionId, shareId: request.shareId,
             requestId: request.requestId, quality: applied, reason: applied === null ? 'unsupported' : reason });
           slot.peer.trace.record(sent ? `已回复画质申请 · ${applied ?? '应用失败'}` : '画质回复未发出 · 信令未连接');
         }
@@ -505,8 +595,8 @@ export class Room {
   }
 
   private receiveQuality(message: Extract<ServerMessage, { type: 'subscription' }>) {
-    const slot = this.peers.get(message.from);
-    if (slot?.connectionId !== message.fromConnectionId || slot.incoming?.shareId !== message.shareId || slot.requested?.requestId !== message.requestId) return;
+    const slot = this.sourceSlot(message.from, message.fromConnectionId);
+    if (slot?.incoming?.shareId !== message.shareId || slot.requested?.requestId !== message.requestId) return;
     slot.peer.trace.record(`已收到共享端回复 · ${message.quality ?? '应用失败'}`);
     slot.incoming.pending = false;
     slot.incoming.rejected = message.quality === null;
@@ -539,6 +629,64 @@ export class Room {
       this.refreshOutgoing();
       this.update();
     } finally { this.sampling = false; }
+  }
+
+  private clearNativeTimer() {
+    window.clearTimeout(this.nativeTimer);
+    this.nativeTimer = undefined;
+  }
+
+  private finishNativeStop() {
+    const self = this.self();
+    if (!this.snapshot.nativeStopping || this.snapshot.nativeStatus.phase !== 'idle' || self?.nativeConnectionId || self?.nativeHost) return;
+    this.clearNativeTimer();
+    this.snapshot = { ...this.snapshot, nativeStopping: false };
+  }
+
+  private receiveNativeStatus(status: NativeStatus) {
+    if (!this.snapshot.nativeAvailable) return;
+    const decision = status.request?.requestId === this.snapshot.nativeDecision ? this.snapshot.nativeDecision : undefined;
+    this.snapshot = { ...this.snapshot, nativeStatus: status, nativeDecision: decision };
+    if (!this.snapshot.nativeStopping && status.phase !== 'starting') this.clearNativeTimer();
+    this.finishNativeStop();
+    this.update();
+  }
+
+  startNative() {
+    if (!this.snapshot.online || !this.snapshot.nativeAvailable || this.nativeBusy || this.admission || this.capture) return false;
+    if (!this.send({ type: 'native_start' })) return false;
+    this.clearNativeTimer();
+    this.nativeTimer = window.setTimeout(() => {
+      if (this.snapshot.nativeStatus.phase !== 'starting') return;
+      const stopping = this.stopNative();
+      this.update({ error: stopping ? '本机主屏启动超时，正在停止共享。' : '本机主屏启动超时，请停止后重试。' });
+    }, 30_000);
+    this.update({ error: '', nativeStatus: { type: 'native_status', phase: 'starting' } });
+    return true;
+  }
+
+  stopNative() {
+    if (!this.snapshot.online || !this.snapshot.nativeAvailable || !this.nativeBusy || this.snapshot.nativeStopping) return false;
+    if (!this.send({ type: 'native_stop' })) return false;
+    this.clearNativeTimer();
+    this.nativeTimer = window.setTimeout(() => {
+      this.update({ nativeStopping: false, error: '尚未确认本机主屏停止，请重试或离开房间。' });
+    }, 8000);
+    this.update({ error: '', nativeStopping: true });
+    return true;
+  }
+
+  decideNative(requestId: string, approved: boolean) {
+    const { nativeAvailable, nativeStatus, nativeStopping, nativeDecision } = this.snapshot;
+    if (!nativeAvailable || nativeStatus.phase !== 'sharing' || nativeStopping || nativeStatus.request?.requestId !== requestId || nativeDecision === requestId) return false;
+    if (!this.send({ type: 'native_decision', requestId, approved })) return false;
+    this.update({ nativeDecision: requestId, error: '' });
+    return true;
+  }
+
+  stopNativeControl() {
+    return this.snapshot.nativeAvailable && !this.snapshot.nativeStopping && Boolean(this.snapshot.nativeStatus.controller) &&
+      this.send({ type: 'native_stop_control' });
   }
 
   private startShare(confirmed: boolean) {
@@ -582,6 +730,7 @@ export class Room {
 
   async setCapture(stream: MediaStream | null, confirmedOverflow = false) {
     if (this.stopped) throw new Error('room closed');
+    if (stream && this.nativeBusy) throw new SharingError('请先停止本机主屏共享。');
     const previous = this.capture;
     const revision = ++this.captureRevision;
     if (stream && !this.self()?.shareId) await this.admitShare(confirmedOverflow);
@@ -619,7 +768,7 @@ export class Room {
   }
 
   reportPlayback(id: string, shareId: string, event: PlaybackEvent, code?: number) {
-    const slot = this.peers.get(id);
+    const slot = this.incomingSlot(id);
     const incoming = slot?.incoming;
     if (!incoming || incoming.shareId !== shareId) return;
     const mediaCode = code !== undefined && [1, 2, 3, 4].includes(code) ? ` · MediaError ${code}` : '';
@@ -632,7 +781,8 @@ export class Room {
   }
 
   restartMedia(id: string) {
-    const slot = this.peers.get(id);
+    const browserId = this.snapshot.members.find((member) => member.id === id)?.connectionId;
+    const slot = this.incomingSlot(id) ?? (browserId ? this.peers.get(browserId) : undefined);
     if (!slot) return;
     if (this.control?.target.to === id) this.retireControl();
     slot.negotiationFailed = false;
@@ -648,10 +798,13 @@ export class Room {
   }
 
   close(leave = false) {
+    if (this.stopped) return;
     this.retireControl();
+    if (this.snapshot.nativeAvailable && this.nativeBusy && !this.snapshot.nativeStopping) this.send({ type: 'native_stop' });
     if (leave) this.send({ type: 'leave' });
     this.stopped = true;
     this.finishAdmission(new SharingError('已离开房间。'));
+    this.clearNativeTimer();
     window.clearTimeout(this.timer);
     window.clearInterval(this.sampler);
     this.socket?.close();

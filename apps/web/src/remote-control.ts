@@ -36,10 +36,14 @@ export class ControlViewer {
   private grant?: string;
   private sequence = 0;
   private stopped = false;
+  private signaledApproval = false;
 
   constructor(readonly target: ControlTarget, readonly channel: InputChannel, private readonly requestedAt: number) {}
 
   get active() { return !this.stopped && Boolean(this.grant); }
+  get approved() { return !this.stopped && this.signaledApproval; }
+
+  approve() { if (!this.stopped) this.signaledApproval = true; }
 
   expired(now: number) { return !this.active && now - this.requestedAt >= REQUEST_MS; }
 

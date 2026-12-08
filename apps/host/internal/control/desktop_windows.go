@@ -49,9 +49,20 @@ func DesktopAvailable() bool { return CheckDesktop() == nil }
 func desktopAvailable() bool { return checkDesktop() == nil }
 
 func checkDesktop() error {
-	if err := checkStandardToken(); err != nil {
+	if err := CheckStandardToken(windows.GetCurrentProcessToken()); err != nil {
 		return err
 	}
+	return checkInteractiveDesktop()
+}
+
+// CheckInteractiveDesktop verifies that the current session and input desktop are active.
+func CheckInteractiveDesktop() error {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	return checkInteractiveDesktop()
+}
+
+func checkInteractiveDesktop() error {
 	if err := checkInteractiveSession(); err != nil {
 		return err
 	}
@@ -93,8 +104,8 @@ func userObjectName(handle uintptr) string {
 	return syscall.UTF16ToString(name[:])
 }
 
-func checkStandardToken() error {
-	token := windows.GetCurrentProcessToken()
+// CheckStandardToken requires a medium-integrity token without elevation or UIAccess.
+func CheckStandardToken(token windows.Token) error {
 	for _, item := range [...]struct {
 		kind    uint32
 		name    string

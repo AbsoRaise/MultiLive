@@ -37,7 +37,13 @@ export const chatText = z.string().trim().min(1).max(CHAT_TEXT_LIMIT);
 
 export const clientMessage = z.discriminatedUnion('type', [
   z.object({ type: z.literal('chat'), text: chatText }),
-  z.object({ type: z.literal('hello'), roomId: id, sessionToken: token }),
+  z.object({ type: z.literal('hello'), roomId: id, sessionToken: token, localAccess: token.optional() }),
+  z.object({ type: z.literal('native_hello'), roomId: id, sessionToken: token }),
+  z.object({ type: z.literal('native_start') }),
+  z.object({ type: z.literal('native_stop') }),
+  z.object({ type: z.literal('native_stop_control') }),
+  z.object({ type: z.literal('native_decision'), requestId: id, approved: z.boolean() }),
+  z.object({ type: z.literal('operator_pending'), ...target, ...controlRange }),
   z.object({ type: z.literal('signal'), ...target, signal }),
   z.object({ type: z.literal('sharing'), sharing: z.boolean(), confirmedOverflow: z.boolean().optional() }),
   z.object({ type: z.literal('subscribe'), ...subscription, quality }),
@@ -55,13 +61,18 @@ export type QualityReason = z.infer<typeof qualityReason>;
 export type ShareTier = 'standard' | 'overflow';
 export type Signal = z.infer<typeof signal>;
 export type Session = { roomId: string; memberId: string; sessionToken: string; inviteToken?: string };
-export type Member = { id: string; name: string; online: boolean; sharing: boolean; shareId: string | null; shareTier: ShareTier | null; shareOrder: number | null; connectionId: string | null; nativeHost?: true; remoteControl?: RemoteControl };
+export type Member = { id: string; name: string; online: boolean; sharing: boolean; shareId: string | null; shareTier: ShareTier | null; shareOrder: number | null; connectionId: string | null; nativeHost?: true; nativeConnectionId?: string; remoteControl?: RemoteControl };
+export type NativeStatus = { type: 'native_status'; phase: 'idle' | 'starting' | 'sharing'; request?: { requestId: string; name: string }; controller?: string; error?: string };
+export type LocalAccess = { accessToken: string; publicOrigin: string };
 export type IceServer = { urls: string | string[]; username?: string; credential?: string };
 type Source = { from: string; fromConnectionId: string };
 type Subscription = Source & { shareId: string; requestId: number };
 export type ChatMessage = { id: string; author: { id: string; name: string }; text: string; sentAt: number };
 export type ServerMessage =
-  | { type: 'welcome'; version: number; members: Member[]; iceServers: IceServer[]; chat: ChatMessage[]; tunnelMinutes?: number }
+  | { type: 'welcome'; version: number; members: Member[]; iceServers: IceServer[]; chat: ChatMessage[]; tunnelMinutes?: number; nativeAvailable?: true }
+  | NativeStatus
+  | { type: 'operator_decision'; requestId: string; approved: boolean }
+  | { type: 'operator_stop' }
   | { type: 'tunnel_expiring'; minutes: number }
   | { type: 'chat'; message: ChatMessage }
   | { type: 'chat_error'; message: string }

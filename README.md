@@ -54,7 +54,7 @@ npm run share
 
 默认模式需要 **Windows x64、Node.js 22.12+（含 npm）和网络**。从源码直接启动即可：已有 npm 依赖、FFmpeg、Go 和 OpenSSH 会按需复用；缺少时自动按锁文件安装 npm 依赖，或从固定发行来源下载并校验原生工具。启动器会构建 Windows Host，并把 FFmpeg 路径传给它，无须先设置 `MULTILIVE_FFMPEG`。首次准备后，原生工具和 Host 构建产物缓存在 `.multilive-cache/`；不会修改系统 PATH 或安装服务。需要手动指定编码器时，仍可把 `MULTILIVE_FFMPEG` 设为兼容程序的绝对路径。依赖失败时不会开启隧道。FFmpeg 原站无法下载时会自动尝试同一发布者的 GitHub 地址；两个来源都必须通过同一个 SHA-256 校验。若两个来源都无法访问，可换网络重试，或将 `MULTILIVE_FFMPEG` 指向已安装的可信编码器。
 
-准备完成后，命令构建前端，在独占的回环端口启动房间服务，优先连接 tunl.online（TCP 2222）。首次失败后最多重试 3 次，每次最多等 25 秒，失败后间隔 1 秒；全部失败才会改用 Pinggy（`free.pinggy.io` 的 TCP 443）。公网 HTTPS 和 WSS 检查通过后，Host 会在本机请求确认共享主屏并打开本机管理页。**Host 就绪后，终端才输出完整的远控房间邀请**。将它发给信任的观众；每次控制请求仍需在本机批准。停止共享或按 `Ctrl+C` 会关闭房间和隧道。
+准备完成后，命令构建前端，在独占的回环端口启动房间服务，优先连接 tunl.online（TCP 2222）。首次失败后最多重试 3 次，每次最多等 25 秒，失败后间隔 1 秒；全部失败才会改用 Pinggy（`free.pinggy.io` 的 TCP 443）。公网 HTTPS 和 WSS 检查通过后，启动器会在本机打开 MultiLive。用自己的昵称创建或加入房间，点「共享屏幕」→「本机主屏（可申请远控）」才开始采集和发布。画面归在当前成员名下。从「邀请成员」复制公网邀请，访客加入后可对这路画面申请控制，在同一个房间页面逐次批准或拒绝。点「停止共享」只结束画面和控制，按终端 `Ctrl+C` 才关闭房间和隧道。从管理员终端运行时，托管启动器会为当前桌面用户启动普通权限的 Host。若普通权限启动失败，请查看终端提示。
 
 不需要远控，或者分享者不是 Windows x64 时，用仅观看模式。它不启动 Host，仍可在浏览器中共享屏幕：
 
@@ -62,7 +62,7 @@ npm run share
 npm run share -- --view-only
 ```
 
-仅观看模式可加 `--no-open`，不自动打开公网首页。远控模式不自动打开公网房间，只会在本机打开管理页。
+仅观看模式可加 `--no-open`，之后手动打开终端显示的公网首页。主屏远控需要通过启动器自动打开的本机入口进入房间。
 
 要跳过 tunl.online、直接使用 Pinggy，可运行：
 
@@ -98,7 +98,7 @@ ssh -v -F none -T -p 443 -o BatchMode=yes -o StrictHostKeyChecking=yes -o 'UserK
 
 **仅观看模式**：在公网 HTTPS 首页创建房间，点击「共享屏幕」选择来源，再点「复制邀请」。保持分享者浏览器和终端运行。访客直接用浏览器打开邀请并输入昵称。两种模式重启后都要发送新邀请，旧邀请不会迁移。
 
-SSH 隧道提供公开网页和 WSS 信令；视频、音频和已授权的键鼠不经过 HTTP 隧道，由 WebRTC 直连或经 TURN 中继。Host 直连本机信令，本机管理页不对公网开放。临时隧道服务商仍能接触公开网页和信令，**不要用于敏感远程协助**；有此需求时使用可信的自管 HTTPS 入口。临时分享默认使用公共 STUN，也可以通过 `STUN_URLS` 指定服务。
+SSH 隧道提供公开网页和 WSS 信令；视频、音频和已授权的键鼠不经过 HTTP 隧道，由 WebRTC 直连或经 TURN 中继。Host 直连本机信令，房间的批准和停止操作仅能从本机操作入口使用。临时隧道服务商仍能接触公开网页和信令，**不要用于敏感远程协助**；有此需求时使用可信的自管 HTTPS 入口。临时分享默认使用公共 STUN，也可以通过 `STUN_URLS` 指定服务。
 
 ### 为临时分享启用 TURN 回退
 
@@ -125,6 +125,32 @@ SSH 隧道提供公开网页和 WSS 信令；视频、音频和已授权的键�
 
 默认远控和仅观看模式都会尝试 WebRTC 直连，直连失败时可使用中继。若要强制中继做浏览器专项验证，使用仅观看模式，在创建房间前给公网首页加 `?ice=relay`；生成的邀请也会携带该参数。请让另一台设备使用不同网络入房，确认有画面，并在 `chrome://webrtc-internals` 或 `edge://webrtc-internals` 中核对选中的候选对包含 `relay`。验证后用普通链接创建房间，恢复直连优先。
 
+## 构建 Windows 安装包
+
+在 Windows x64 发布机上准备 Node.js 22.12+、npm、Go 1.24+ 和 [Inno Setup 7.0.2 或更新版本](https://jrsoftware.org/isdl.php)（含简体中文安装语言）。若编译器装在非标准位置，将 `INNO_SETUP_ISCC` 设置为 `ISCC.exe` 的绝对路径。构建端需要联网准备固定版本依赖；用户在安装时不需要下载运行时或安装开发工具。
+
+在项目根目录先安装构建依赖：
+
+```powershell
+npm ci --ignore-scripts
+```
+
+只构建独立运行目录，不编译安装程序：
+
+```powershell
+npm run build:installer -- --stage-only
+```
+
+生成内部验收用的 `MultiLive-Setup.exe` 和 SHA-256：
+
+```powershell
+npm run build:installer -- --test-package
+```
+
+产物位于 `dist/windows/` 下本次构建的目录。测试版不附 FFmpeg 的完整对应源代码，不用于公开再分发。公开发行前应核对 FFmpeg 及静态链接库的对应源代码、构建脚本与其他第三方许可材料，用 `MULTILIVE_FFMPEG_SOURCE` 指定核对过的源代码归档绝对路径，再运行不带测试参数的 `npm run build:installer`。为公开发行签名后，应重新计算安装包的 SHA-256。
+
+安装向导使用简体中文，始终显示「选择安装位置」。首次默认 `%LOCALAPPDATA%\Programs\MultiLive`，升级默认带出上次目录，仍可浏览或输入其他可写路径。升级换目录不会自动删除旧安装；需要移走旧版本时，先卸载旧版。安装完成后可从开始菜单启动 MultiLive，或通过 Windows「已安装的应用」卸载。安装程序不会替用户启动房间；启动 MultiLive 后仍须主动选择主屏、逐次批准远控。
+
 ## 构建与验证
 
 ```powershell
@@ -143,7 +169,13 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-浏览器自动化使用动态合成轨道，验证双向媒体、取消／切换来源、刷新和停止共享。另有 8 人场景验证四路动态缩略、同一观众两路 1080p、其他观众仍看缩略，以及第 9 人无法入房。这不等于已经验证真实跨网、原生选屏或所有设备的持续帧率。
+浏览器自动化使用动态合成轨道，验证双向媒体、取消／切换来源、刷新和停止共享。另有 8 人场景验证四路动态缩略、同一观众两路 1080p、其他观众仍看缩略，以及第 9 人无法入房。
+
+安装 Go 并运行 `npm run build` 后，可执行下面的专项测试。它用真实房间服务、两个浏览器会话和 Go Host 的 WebRTC，会验证批准后送达的键鼠包。画面和输入端均使用测试夹具。
+
+```powershell
+& { $env:PLAYWRIGHT_NATIVE = '1'; try { npm run test:browser -- tests/e2e/native-host.pw.ts } finally { Remove-Item Env:PLAYWRIGHT_NATIVE } }
+```
 
 ### 部分设备收不到共享时
 

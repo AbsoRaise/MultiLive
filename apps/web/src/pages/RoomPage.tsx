@@ -11,6 +11,7 @@ import { RoomSidebar } from '../features/room/RoomSidebar';
 import { TunnelExpiryNotice } from '../features/room/TunnelExpiryNotice';
 import type { SidebarTab } from '../features/room/RoomSidebar';
 import { inviteLink } from '../features/room/session';
+import type { LocalAccessState } from '../features/room/local-access';
 import { MAX_MEMBERS, STANDARD_SHARES, useRoom } from '../features/room/use-room';
 
 function VolumeControl({ label, volume, onChange, disabled }: {
@@ -24,13 +25,14 @@ function VolumeControl({ label, volume, onChange, disabled }: {
   </label>;
 }
 
-export function RoomPage({ session, onLeave }: { session: Session; onLeave: () => void }) {
+export function RoomPage({ session, localAccess, onLeave }: { session: Session; localAccess: LocalAccessState; onLeave: () => void }) {
   const {
-    connection, state, local, members, shareCount, captureSupported, busy, notice, setNotice,
+    connection, state, local, members, shareCount, captureSupported, busy, notice, setNotice, nativeBusy, startNativeCapture,
     microphoneOn, microphoneBusy, microphoneVolume, microphoneSupported, changeMicrophoneVolume, toggleMicrophone,
     confirmOverflow, cancelOverflow, startCapture, stopCapture, leave,
-  } = useRoom(session);
+  } = useRoom(session, localAccess.access);
   const [inviteOpen, setInviteOpen] = useState<'link' | 'qr' | null>(null);
+  const [sourceOpen, setSourceOpen] = useState(false);
   const [inviteCopied, setInviteCopied] = useState(false);
   const [playbackVolume, setPlaybackVolume] = useState(100);
   const [diagnostics, setDiagnostics] = useState<{ memberId?: string } | null>(null);
@@ -51,9 +53,21 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
   }, []);
   const self = members.find((member) => member.id === session.memberId) ?? { id: session.memberId, name: '你', shareId: null };
   const overflowCount = members.filter((member) => member.shareTier === 'overflow').length;
-  const link = inviteLink(session);
+  const link = inviteLink(session, localAccess.access?.publicOrigin);
   const code = session.roomId.slice(0, 8).toUpperCase();
   const tunnelMinutes = state.online ? state.tunnelMinutes : undefined;
+  const { nativeAvailable, nativeStatus, nativeStopping, nativeDecision } = state;
+  const { request, controller } = nativeStatus;
+  const nativeSharing = nativeStatus.phase === 'sharing' || Boolean('nativeHost' in self && self.nativeHost);
+  const controlDisabled = 'remoteControl' in self && self.remoteControl?.status === 'disabled';
+
+  function stopNative() {
+    setNotice(connection?.stopNative() ? '' : '未能发出停止共享指令，请检查房间连接后重试。');
+  }
+
+  function decideNative(requestId: string, approved: boolean) {
+    setNotice(connection?.decideNative(requestId, approved) ? '' : '该控制请求已失效或房间未连接。');
+  }
 
   function updateDanmaku(preferences: DanmakuPreferences) {
     setDanmaku(preferences);
@@ -98,13 +112,33 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
       <TunnelExpiryNotice minutes={tunnelMinutes}/>
       <div className="room-notices" role="status">
         {state.pressure && <p>连接或设备负载偏高，正在优先保护已有画面。</p>}
-        {!captureSupported && <p>当前环境支持观看。发起共享请使用支持屏幕采集的浏览器，并通过 HTTPS 或本机地址打开。</p>}
+        {!captureSupported && !nativeAvailable && <p>当前环境支持观看。发起共享请使用支持屏幕采集的浏览器，并通过 HTTPS 或本机地址打开。</p>}
+        {localAccess.error && <p>{localAccess.error}</p>}
         {state.error && <p>{state.error}</p>}
+        {nativeStatus.error && <p>{nativeStatus.error}</p>}
         {notice && <p>{notice}<button type="button" className="icon-button" aria-label="关闭提示" onClick={() => setNotice('')}><Icon name="close" size={15}/></button></p>}
       </div>
+      {nativeAvailable && nativeBusy && <section className="native-share-status" aria-label="本机主屏共享状态">
+        <div role="status">
+          <strong>{nativeStopping ? '正在停止本机主屏…' : nativeSharing ? '正在共享本机主屏' : '正在启动本机主屏…'}</strong>
+          {nativeSharing && (controlDisabled
+            ? <span>本次共享的远控已停用。重新共享主屏后可接受申请。</span>
+            : <span>{controller ? `${controller} 正在远程控制。` : request ? `${request.name} 请求远程控制。` : '访客可以申请远程控制。'} 本机可按 Ctrl+Alt+F10 停止控制。</span>)}
+        </div>
+        <div className="native-share-actions">
+          {request && nativeSharing && !nativeStopping && <>
+            <button type="button" className="button primary" disabled={nativeDecision === request.requestId} onClick={() => decideNative(request.requestId, true)}>允许</button>
+            <button type="button" className="button" disabled={nativeDecision === request.requestId} onClick={() => decideNative(request.requestId, false)}>拒绝</button>
+          </>}
+          {controller && <button type="button" className="button" disabled={nativeStopping} onClick={() => {
+            if (!connection?.stopNativeControl()) setNotice('未能发出停止控制指令，请检查房间连接。');
+          }}>停止控制</button>}
+          <button type="button" className="button danger" disabled={nativeStopping} onClick={stopNative}><Icon name="stop" size={16}/>停止共享</button>
+        </div>
+      </section>}
       <div className="workspace">
         <ShareStage room={connection} shares={state.shares} chat={state.online ? state.chat : undefined} danmaku={danmaku} self={self} local={local} shareCount={shareCount}
-          overflowCount={overflowCount} alone={members.length < 2} onNotice={setNotice}
+          nativeSharing={nativeSharing} overflowCount={overflowCount} alone={members.length < 2} onNotice={setNotice}
           onDiagnostics={(memberId) => setDiagnostics({ memberId })} playbackVolume={playbackVolume} tunnelMinutes={tunnelMinutes}/>
         <RoomSidebar panelRef={sidebar} tab={tab} onTab={setTab} members={members} selfId={session.memberId}
           chat={state.chat} chatError={state.chatError} online={state.online} onSend={(text) => connection?.sendChat(text) ?? false}/>
@@ -115,9 +149,10 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
       <div className="dock-row" role="group" aria-label="房间操作">
         <span className="dock-room">房间号 <strong>{code}</strong></span>
         <div className="dock-group">
-          <button type="button" className="button primary" onClick={() => void startCapture()}
-            disabled={busy || microphoneBusy || !state.online || !captureSupported}>
-            <Icon name={local ? 'swap' : 'share'} size={17}/>{busy ? '正在选择…' : local ? '切换来源' : '共享屏幕'}
+          <button type="button" className="button primary" aria-haspopup={nativeAvailable ? 'dialog' : undefined}
+            onClick={() => nativeAvailable ? setSourceOpen(true) : void startCapture()}
+            disabled={busy || microphoneBusy || !state.online || nativeStopping || (!captureSupported && !nativeAvailable)}>
+            <Icon name={local || nativeBusy ? 'swap' : 'share'} size={17}/>{busy ? '正在选择…' : local || nativeBusy ? '切换来源' : '共享屏幕'}
           </button>
           {local && <button type="button" className="button danger" disabled={busy} onClick={() => void stopCapture()}><Icon name="stop" size={16}/>停止共享</button>}
         </div>
@@ -149,6 +184,18 @@ export function RoomPage({ session, onLeave }: { session: Session; onLeave: () =
     {inviteOpen && link && <InviteDialog link={link} initialQr={inviteOpen === 'qr'} onClose={() => setInviteOpen(null)}/>}
     {diagnostics && <ConnectionDiagnostics state={state} focusMember={diagnostics.memberId} onClose={() => setDiagnostics(null)}/>}
     {danmakuOpen && <DanmakuSettings preferences={danmaku} onChange={updateDanmaku} onClose={() => setDanmakuOpen(false)}/>}
+    {sourceOpen && <Modal title="选择共享来源" icon="share" onClose={() => setSourceOpen(false)}>
+      <p>浏览器来源仅供观看。本机主屏共享后，访客可以申请控制，每次都须由你允许。</p>
+      {nativeBusy && captureSupported && <p role="status">{nativeStopping ? '正在等待本机主屏停止…' : '切换到浏览器来源前，需要先停止本机主屏共享。'}</p>}
+      {nativeBusy && (notice || state.error) && <p role="status">{notice || state.error}</p>}
+      <div className="modal-actions">
+        {captureSupported && (nativeBusy
+          ? <button type="button" className="button" disabled={!state.online || nativeStopping} onClick={stopNative}>停止本机共享以切换</button>
+          : <button type="button" className="button" disabled={busy || !state.online} onClick={() => { setSourceOpen(false); void startCapture(); }}>浏览器共享（仅观看）</button>)}
+        {nativeAvailable && <button type="button" className="button primary" disabled={nativeBusy || busy || !state.online}
+          onClick={() => { setSourceOpen(false); void startNativeCapture(); }}>本机主屏（可申请远控）</button>}
+      </div>
+    </Modal>}
     {confirmOverflow && <Modal title={`当前已有 ${STANDARD_SHARES} 路标准共享`} icon="alert" onClose={cancelOverflow}>
       <p>继续后不保证共享质量。其他成员可按需观看。连接或设备负载偏高时，优先保护已在播放的画面。</p>
       <div className="modal-actions">

@@ -258,6 +258,9 @@ button.room-id:hover { background: #edf3ff; border-color: #b9cdf7; }
 .room-notices { display: grid; gap: 6px; margin-bottom: 12px; }
 .room-notices p { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 0; padding: 8px 11px; color: #354f76; background: #eaf1ff; border: 1px solid #d8e4fa; border-radius: 8px; font-size: 13px; line-height: 1.5; }
 .room-notices .icon-button { width: 25px; height: 25px; background: transparent; flex: none; }
+.native-share-status { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: center; justify-content: space-between; margin-bottom: 12px; padding: 10px 12px; color: #354f76; background: #eaf1ff; border: 1px solid #d8e4fa; border-radius: 8px; }
+.native-share-status [role="status"] { display: grid; gap: 3px; min-width: 0; overflow-wrap: anywhere; font-size: 13px; }
+.native-share-actions { display: flex; flex-wrap: wrap; gap: 7px; }
 .player-placeholder { display: grid; place-items: center; position: absolute; inset: 0; color: #9aabc6; }
 .loading-mascot { display: block; }
 .loading-mascot img { display: block; width: 100%; height: auto; }

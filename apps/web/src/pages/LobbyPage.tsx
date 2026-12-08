@@ -4,8 +4,9 @@ import type { Session } from '@multi-live/protocol';
 import { Brand, Icon } from '../components/ui';
 import { LoadingMascot } from '../components/LoadingMascot';
 import { clearIncomingInvite, enterRoom, hasIncomingInvite } from '../features/room/session';
+import type { LocalAccessState } from '../features/room/local-access';
 
-export function LobbyPage({ onEnter }: { onEnter: (session: Session) => void }) {
+export function LobbyPage({ onEnter, localAccess }: { onEnter: (session: Session) => void; localAccess: LocalAccessState }) {
   const [incoming, setIncoming] = useState(hasIncomingInvite);
   const [mode, setMode] = useState<'create' | 'join'>(incoming ? 'join' : 'create');
   const [name, setName] = useState('');
@@ -21,7 +22,7 @@ export function LobbyPage({ onEnter }: { onEnter: (session: Session) => void }) 
     setBusy(true);
     setNotice('');
     try {
-      onEnter(await enterRoom(name, joining ? (incoming ? location.href : address) : undefined));
+      onEnter(await enterRoom(name, joining ? (incoming ? location.href : address) : undefined, localAccess.access?.publicOrigin));
     } catch (error) {
       setNotice(error instanceof TypeError ? '无法连接房间服务，请检查网络后重试。' : (error as Error).message);
     } finally {
@@ -53,6 +54,7 @@ export function LobbyPage({ onEnter }: { onEnter: (session: Session) => void }) 
           setMode('create');
           setNotice('');
         }}>返回大厅</button>}
+        {localAccess.error && <p className="entry-notice" role="status">{localAccess.error}</p>}
         {notice && <p className="entry-notice" role="alert">{notice}</p>}
       </form>
     </main>

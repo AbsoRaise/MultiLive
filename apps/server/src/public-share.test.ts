@@ -1,8 +1,8 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from 'ws';
-import type { Session } from '@multi-live/protocol';
+import type { ClientMessage, LocalAccess, ServerMessage, Session } from '@multi-live/protocol';
 import type { ManagedHostRoom } from './remote-share.ts';
 import { runPublicShare } from './public-share.ts';
 import { verifyPublicHealth, verifySignalUpgrade } from './public-probe.ts';
@@ -363,111 +363,120 @@ describe('public share', () => {
     await expect(fetch(`${await run.local.promise}/api/health`)).rejects.toThrow();
   });
 
-  it('connects the managed Host locally and lets guests join the same room with the public origin', async () => {
+  function post(entry: string, path: string, body: unknown, origin = entry, host?: string) {
+    return fetch(`${entry}${path}`, { method: 'POST', headers: { origin, 'content-type': 'application/json',
+      ...(host && { host }) }, body: JSON.stringify(body) });
+  }
+
+  async function connect(entry: string, origin: string, session: Session, localAccess?: string, native = false) {
+    const ws = new WebSocket(`${entry.replace(/^http:/, 'ws:')}/api/signal`, { origin });
+    const events: ServerMessage[] = [];
+    ws.on('message', (data) => events.push(JSON.parse(data.toString()) as ServerMessage));
+    await once(ws, 'open');
+    const send = (message: ClientMessage) => ws.send(JSON.stringify(message));
+    send(native ? { type: 'native_hello', roomId: session.roomId, sessionToken: session.sessionToken }
+      : { type: 'hello', roomId: session.roomId, sessionToken: session.sessionToken, localAccess });
+    return { ws, events, send };
+  }
+
+  it('opens the original room entry, then publishes on behalf of the same member only on request', async () => {
     const started = deferred<ManagedHostRoom>();
-    const run = harness({ runHost: async (host) => {
+    const runHost = vi.fn(async (host: ManagedHostRoom) => {
       started.resolve(host);
       await new Promise<void>((resolve) => host.signal.addEventListener('abort', () => resolve(), { once: true }));
-    } });
-    const host = await started.promise;
-    expect(host.publicOrigin).toBe(publicOrigin);
-    expect(host.signalOrigin).toBe(await run.local.promise);
+    });
+    const run = harness({ runHost });
+    await run.published.promise;
+    const entry = new URL(run.ready.mock.calls[0][2]);
+    const local = entry.origin;
+    const publicEntry = await run.local.promise;
+    const token = new URLSearchParams(entry.hash.slice(1)).get('local');
+    expect(local).not.toBe(publicEntry);
     expect(run.proxy.verifySignal).toHaveBeenCalledOnce();
-    expect(run.ready).not.toHaveBeenCalled();
-    const local = host.signalOrigin;
-    const signalUrl = new URL('/api/signal', local.replace(/^http:/, 'ws:'));
-    const localPost = await fetch(`${local}/api/rooms`, {
-      method: 'POST', headers: { origin: local, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'Blocked' }),
-    });
-    expect(localPost.status).toBe(403);
-    const res = await fetch(`${local}/api/rooms/${host.session.roomId}/join`, {
-      method: 'POST', headers: { origin: publicOrigin, 'content-type': 'application/json' },
-      body: JSON.stringify({ name: '访客', inviteToken: host.session.inviteToken }),
-    });
-    expect(res.status).toBe(200);
-    const guest = await res.json() as Session;
-    async function connect(origin: string, session: Session) {
-      const ws = new WebSocket(signalUrl, { origin });
-      try {
-        await once(ws, 'open');
-        const next = once(ws, 'message');
-        ws.send(JSON.stringify({ type: 'hello', roomId: session.roomId, sessionToken: session.sessionToken }));
-        const [data] = await next;
-        return JSON.parse(data.toString());
-      } finally { ws.terminate(); }
-    }
-    expect(await connect(publicOrigin, host.session)).toMatchObject({ type: 'error', code: 'invalid_session' });
-    expect(await connect(local, guest)).toMatchObject({ type: 'error', code: 'invalid_session' });
-    expect(await connect(local, host.session)).toMatchObject({ type: 'welcome', members: [
-      expect.objectContaining({ id: host.session.memberId, nativeHost: true, online: true }),
-      expect.objectContaining({ id: guest.memberId }),
-    ] });
-    expect(await connect(publicOrigin, guest)).toMatchObject({ type: 'welcome' });
-    host.ready();
-    expect(run.ready).toHaveBeenCalledExactlyOnceWith(publicOrigin, 'pinggy',
-      `https://${new URL(publicOrigin).host}/#invite=${host.session.roomId}.${host.session.inviteToken}`);
-    expect(run.ready.mock.calls.flat().join(' ')).not.toContain(host.session.sessionToken);
-    const disconnect = new Error('模拟隧道退出');
-    run.failure.abort(disconnect);
-    await expect(run.completion).rejects.toBe(disconnect);
-    expect(host.signal.aborted).toBe(true);
+    expect(runHost).not.toHaveBeenCalled();
+    expect((await post(publicEntry, '/api/local-access', { token }, local, entry.host)).status).toBe(404);
+    const accessResponse = await post(local, '/api/local-access', { token });
+    expect(accessResponse.status).toBe(200);
+    const access = await accessResponse.json() as LocalAccess;
+    expect(access.publicOrigin).toBe(publicOrigin);
+    expect((await post(local, '/api/local-access', { token })).status).toBe(403);
+    const owner = await (await post(local, '/api/rooms', { name: '共享者本人' })).json() as Session;
+    const viewer = await (await post(publicEntry, `/api/rooms/${owner.roomId}/join`,
+      { name: '访客', inviteToken: owner.inviteToken }, publicOrigin)).json() as Session;
+    const browser = await connect(local, local, owner, access.accessToken);
+    const guest = await connect(publicEntry, publicOrigin, viewer, access.accessToken);
+    await expect.poll(() => browser.events[0]).toMatchObject({ type: 'welcome', nativeAvailable: true });
+    await expect.poll(() => guest.events[0]?.type).toBe('welcome');
+    expect(guest.events[0]).not.toHaveProperty('nativeAvailable');
+    guest.send({ type: 'native_start' });
+    guest.send({ type: 'chat', text: '测试' });
+    await expect.poll(() => browser.events.find(({ type }) => type === 'chat')).toBeDefined();
+    expect(runHost).not.toHaveBeenCalled();
+
+    browser.send({ type: 'native_start' });
+    const launch = await started.promise;
+    expect(launch).toMatchObject({ attached: true, signalOrigin: local, session: { roomId: owner.roomId, memberId: owner.memberId } });
+    expect(launch.session.sessionToken).not.toBe(owner.sessionToken);
+    const impostor = await connect(publicEntry, publicOrigin, launch.session, undefined, true);
+    await expect.poll(() => impostor.events[0]).toMatchObject({ type: 'error', code: 'invalid_session' });
+    const host = await connect(local, local, launch.session, undefined, true);
+    host.send({ type: 'sharing', sharing: true });
+    const share = () => guest.events.filter((event) => event.type === 'members').at(-1)?.members.find((member) => member.id === owner.memberId);
+    await expect.poll(share).toMatchObject({ name: '共享者本人', nativeHost: true, sharing: true });
+    expect(guest.events.filter((event) => event.type === 'members').at(-1)?.members).toHaveLength(2);
+    const publication = share()!;
+    expect(publication.connectionId).not.toBe(publication.nativeConnectionId);
+    const sourceId = randomUUID();
+    const shareId = publication.shareId!;
+    host.send({ type: 'control_state', sourceId, shareId, status: 'available' });
+    await expect.poll(() => share()?.remoteControl?.status).toBe('available');
+
+    const range = { requestId: randomUUID(), sourceId, shareId };
+    guest.send({ type: 'control_request', to: owner.memberId, toConnectionId: publication.nativeConnectionId!, ...range });
+    const request = () => host.events.find((event) => event.type === 'control_request');
+    await expect.poll(request).toMatchObject({ from: viewer.memberId, ...range });
+    const watcher = request()!;
+    const resultTarget = { to: watcher.from, toConnectionId: watcher.fromConnectionId, ...range };
+    host.send({ type: 'operator_pending', ...resultTarget });
+    await expect.poll(() => browser.events.at(-1)).toMatchObject({ type: 'native_status', request: { requestId: range.requestId, name: '访客' } });
+    guest.send({ type: 'native_decision', requestId: range.requestId, approved: true });
+    browser.send({ type: 'native_decision', requestId: randomUUID(), approved: true });
+    expect(host.events.filter(({ type }) => type === 'operator_decision')).toHaveLength(0);
+    browser.send({ type: 'native_decision', requestId: range.requestId, approved: true });
+    await expect.poll(() => host.events.filter(({ type }) => type === 'operator_decision')).toEqual([
+      { type: 'operator_decision', requestId: range.requestId, approved: true },
+    ]);
+    host.send({ type: 'control_result', ...resultTarget, status: 'allowed' });
+    await expect.poll(() => guest.events.find(({ type }) => type === 'control_result')).toMatchObject({ ...range, status: 'allowed' });
+    await expect.poll(() => browser.events.at(-1)).toMatchObject({ type: 'native_status', controller: '访客' });
+    browser.send({ type: 'native_stop_control' });
+    await expect.poll(() => host.events.find(({ type }) => type === 'operator_stop')).toBeDefined();
+    browser.send({ type: 'native_stop' });
+    await expect.poll(share).toMatchObject({ name: '共享者本人', sharing: false, shareId: null });
+    expect(launch.signal.aborted).toBe(true);
+    expect(run.stop).not.toHaveBeenCalled();
+    expect((await fetch(`${publicEntry}/api/health`)).ok).toBe(true);
+    run.failure.abort(new Error('模拟隧道退出'));
+    await expect(run.completion).rejects.toThrow('模拟隧道退出');
     expect(run.stop).toHaveBeenCalledOnce();
+    await expect(fetch(`${local}/api/health`)).rejects.toThrow();
   });
 
-  it('starts the Host only after the fallback provider passes both probes', async () => {
-    const unavailable = {
-      name: 'tunl' as const,
-      open: vi.fn(async () => { throw new Error('tunl unavailable'); }),
-      verifyHealth: vi.fn(async () => undefined),
-      verifySignal: vi.fn(async () => undefined),
-    };
-    const pinggy = {
-      ...unavailable, name: 'pinggy' as const,
-      open: vi.fn(async () => ({ origin: publicOrigin, signal: new AbortController().signal, stop: async () => undefined })),
-      verifySignal: vi.fn(async () => undefined),
-    };
-    const ready = vi.fn();
-    const runHost = vi.fn(async (host: ManagedHostRoom) => {
-      expect(host.publicOrigin).toBe(publicOrigin);
-      expect(pinggy.verifySignal).toHaveBeenCalledOnce();
-      host.ready();
-    });
-    await runPublicShare({ signal: new AbortController().signal, ready, retryDelayMs: 0, providers: [unavailable, pinggy], runHost });
-    expect(unavailable.open).toHaveBeenCalledTimes(4);
-    expect(runHost).toHaveBeenCalledOnce();
-    expect(ready).toHaveBeenCalledExactlyOnceWith(publicOrigin, 'pinggy', expect.stringContaining(`${publicOrigin}/#invite=`));
-  });
-
-  it('cleans up without publishing when the Host fails before becoming ready', async () => {
-    const failure = new Error('模拟 Host 启动失败');
-    const run = harness({ runHost: async () => { throw failure; } });
-    await expect(run.completion).rejects.toBe(failure);
-    expect(run.ready).not.toHaveBeenCalled();
-    expect(run.stop).toHaveBeenCalledOnce();
-    await expect(fetch(`${await run.local.promise}/api/health`)).rejects.toThrow();
-  });
-
-  it('cancels the Host while waiting for local consent without publishing an invite', async () => {
-    const waiting = deferred<AbortSignal>();
-    const run = harness({ runHost: async ({ signal, ready }) => {
-      waiting.resolve(signal);
-      await new Promise<void>((resolve) => signal.addEventListener('abort', () => resolve(), { once: true }));
-      ready(); // A late readiness notification must not publish an invitation.
-    } });
-    const hostSignal = await waiting.promise;
+  it('reports a failed Host in the same room and keeps sharing service running', async () => {
+    const failure = vi.fn(async () => { throw new Error('模拟 Host 启动失败'); });
+    const run = harness({ runHost: failure });
+    await run.published.promise;
+    const entry = new URL(run.ready.mock.calls[0][2]);
+    const token = new URLSearchParams(entry.hash.slice(1)).get('local');
+    const access = await (await post(entry.origin, '/api/local-access', { token })).json() as LocalAccess;
+    const session = await (await post(entry.origin, '/api/rooms', { name: '共享者本人' })).json() as Session;
+    const browser = await connect(entry.origin, entry.origin, session, access.accessToken);
+    browser.send({ type: 'native_start' });
+    await expect.poll(() => browser.events.at(-1)).toMatchObject({ type: 'native_status', phase: 'idle', error: expect.stringContaining('已退出') });
+    expect(failure).toHaveBeenCalledOnce();
+    expect(run.stop).not.toHaveBeenCalled();
     run.control.abort();
     await run.completion;
-    expect(hostSignal.aborted).toBe(true);
-    expect(run.ready).not.toHaveBeenCalled();
-    expect(run.stop).toHaveBeenCalledOnce();
-  });
-
-  it('closes the tunnel when the ready Host stops sharing', async () => {
-    const run = harness({ runHost: async ({ ready }) => { ready(); } });
-    await run.completion;
-    expect(run.ready).toHaveBeenCalledOnce();
-    expect(run.stop).toHaveBeenCalledOnce();
-    await expect(fetch(`${await run.local.promise}/api/health`)).rejects.toThrow();
   });
 
   it('closes the local service if the tunnel exits unexpectedly', async () => {

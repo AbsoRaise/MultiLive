@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { addAbortListener } from 'node:events';
 import { statSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -6,14 +7,8 @@ import type { Session } from '@multi-live/protocol';
 import { readConfig } from './config.ts';
 import { buildServer } from './server.ts';
 import { isAbsolute } from 'node:path';
+import { localOperator } from './local-operator.ts';
 export { publicRemoteOrigin, readRemoteOptions } from './share-options.ts';
-
-export function remoteInvite(origin: string, { roomId, inviteToken }: Pick<Session, 'roomId' | 'inviteToken'>) {
-  if (!inviteToken) throw new Error('远控房间缺少邀请凭据。');
-  const invite = new URL('/', origin);
-  invite.hash = `invite=${roomId}.${inviteToken}`;
-  return invite.href;
-}
 
 export function resolveHost() {
   if (process.platform !== 'win32' || process.arch !== 'x64') {
@@ -30,11 +25,12 @@ export type ManagedHostRoom = {
   signalOrigin: string;
   publicOrigin?: string;
   session: Session;
+  attached?: true;
   signal: AbortSignal;
   ready: () => void;
 };
 
-export async function runManagedHost(executable: string, { signalOrigin, publicOrigin, session, signal, ready }: ManagedHostRoom) {
+export async function runManagedHost(executable: string, { signalOrigin, publicOrigin, session, attached, signal, ready }: ManagedHostRoom) {
   if (signal.aborted) return;
   const child = spawn(executable, ['--managed'], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
   const lines = createInterface({ input: child.stdout });
@@ -66,12 +62,12 @@ export async function runManagedHost(executable: string, { signalOrigin, publicO
           ready();
           published = true;
         } catch (error) {
-          failure = new Error('无法发布远控房间邀请。', { cause: error });
+          failure = new Error('无法完成 Windows Host 启动。', { cause: error });
           shutdown();
         }
       });
       if (signal.aborted) shutdown();
-      else child.stdin.write(`${JSON.stringify({ origin: signalOrigin, publicOrigin, roomId: session.roomId,
+      else child.stdin.write(`${JSON.stringify({ origin: signalOrigin, publicOrigin, attached, roomId: session.roomId,
         memberId: session.memberId, sessionToken: session.sessionToken })}\n`);
     });
   } finally {
@@ -81,30 +77,28 @@ export async function runManagedHost(executable: string, { signalOrigin, publicO
   }
 }
 
-export async function runRemoteShare({ publicOrigin, staticRoot, signal }: {
+export async function runRemoteShare({ publicOrigin, staticRoot, signal, ready }: {
   publicOrigin?: string;
   staticRoot: string;
   signal: AbortSignal;
+  ready: (origin: string, localEntry: string) => void;
 }) {
   if (signal.aborted) return;
   const executable = resolveHost();
   const config = readConfig({ ...process.env, REMOTE_CONTROL: '1', PUBLIC_ORIGINS: publicOrigin }, false);
   let origin = publicOrigin;
-  const { app, createNativeRoom } = await buildServer({ ...config, allowsOrigin: (value) => value === origin }, staticRoot);
+  const operator = localOperator((room) => runManagedHost(executable, room), () => origin);
+  const { app } = await buildServer({ ...config, allowsOrigin: (value) => value === origin }, staticRoot, undefined, operator.config);
   try {
     const address = await app.listen({ host: '127.0.0.1', port: config.port });
+    await operator.listen(app.server);
     if (signal.aborted) return;
-    const inviteOrigin = origin ??= address;
-    const session = createNativeRoom('本机 Windows');
-    if (!session) throw new Error('无法预留远控房间。');
-    await runManagedHost(executable, { signalOrigin: inviteOrigin, session, signal, ready() {
-      console.log(`\n远控房间邀请：${remoteInvite(inviteOrigin, session)}`);
-      console.log('控制需在本机批准；Ctrl+C 停止共享。');
-    } });
+    ready(origin ??= address, operator.entryURL());
+    if (!signal.aborted) await new Promise<void>((resolve) => { addAbortListener(signal, () => resolve()); });
   } finally {
     for (const socket of app.websocketServer.clients) socket.terminate();
     const closing = app.close();
     app.server.closeAllConnections();
-    await closing;
+    await Promise.all([closing, operator.close()]);
   }
 }

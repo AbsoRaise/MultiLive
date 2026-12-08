@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type { Session } from '@multi-live/protocol';
 import { emptyRoom, Room, SharingError } from '../../room';
 import { ShareAudioMixer } from './share-audio';
+import type { LocalOperatorAccess } from './local-access';
 
 export const STANDARD_SHARES = 4;
 export const MAX_MEMBERS = 8;
@@ -28,7 +29,7 @@ function captureError(error: unknown, switching: boolean) {
   return switching ? '暂时无法切换来源，原画面不变。' : '无法启动共享，请重新选择来源。';
 }
 
-export function useRoom(session: Session) {
+export function useRoom(session: Session, access?: LocalOperatorAccess) {
   const [connection, setConnection] = useState<Room | null>(null);
   const [state, setState] = useState(emptyRoom);
   const [busy, setBusy] = useState(false);
@@ -50,7 +51,7 @@ export function useRoom(session: Session) {
   const shareCount = members.filter((member) => member.shareTier === 'standard').length;
 
   useEffect(() => {
-    const current = new Room(session, setState, () => { void stopCapture(); });
+    const current = new Room(session, setState, () => { void stopCapture(); }, access);
     room.current = current;
     setConnection(current);
     current.connect();
@@ -61,7 +62,7 @@ export function useRoom(session: Session) {
       localRef.current = null;
       releaseMicrophone();
     };
-  }, [session]);
+  }, [session, access]);
 
   function releaseMicrophone() {
     const context = microphoneTask.current?.context;
@@ -162,7 +163,7 @@ export function useRoom(session: Session) {
 
   async function startCapture(confirmed = false) {
     const current = room.current;
-    if (!current || !state.online || !captureSupported || choosing.current || microphoneTask.current) return;
+    if (!current || !state.online || !captureSupported || current.nativeBusy || choosing.current || microphoneTask.current) return;
     if (!localRef.current && shareCount >= STANDARD_SHARES && !confirmed) {
       setConfirmOverflow(true);
       return;
@@ -220,8 +221,24 @@ export function useRoom(session: Session) {
     }
   }
 
+  async function startNativeCapture() {
+    const current = room.current;
+    if (!current || !state.online || !state.nativeAvailable || current.nativeBusy || choosing.current || microphoneTask.current) return;
+    choosing.current = true;
+    setBusy(true);
+    setNotice('');
+    try {
+      if (localRef.current) await stopCapture();
+      if (room.current === current && !current.startNative()) setNotice('无法启动本机主屏，请检查连接后重试。');
+    } finally {
+      choosing.current = false;
+      if (room.current === current) setBusy(false);
+    }
+  }
+
   return {
     connection, state, local, members, shareCount, captureSupported, busy, notice, setNotice,
+    nativeBusy: connection?.nativeBusy ?? false, startNativeCapture,
     microphoneOn, microphoneBusy, microphoneVolume, microphoneSupported, changeMicrophoneVolume, toggleMicrophone,
     confirmOverflow, cancelOverflow: () => setConfirmOverflow(false), startCapture, stopCapture, leave,
   };

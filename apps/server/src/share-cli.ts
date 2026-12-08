@@ -13,17 +13,31 @@ function openBrowser(origin: string) {
   browser.unref();
 }
 
+const startupBanner = `        +----------+
+        |   LIVE   |
+   +----+          |
+   |    +----------+
+   |         |
+   +---------+
+
+   MultiLive | 多人共享台`;
+
 async function main() {
   const options = parseShareOptions(process.argv.slice(2));
   const webDist = new URL('../../web/dist/', import.meta.url);
   if (!statSync(new URL('index.html', webDist), { throwIfNoEntry: false })?.isFile()) throw new Error('缺少前端构建，请运行 npm run share。');
+  console.log(`${startupBanner}\n`);
   const stop = new AbortController();
   const onStop = () => stop.abort();
   process.on('SIGINT', onStop);
   process.on('SIGTERM', onStop);
   try {
     if (options.mode === 'local') {
-      await runRemoteShare({ publicOrigin: options.publicOrigin, staticRoot: fileURLToPath(webDist), signal: stop.signal });
+      await runRemoteShare({ publicOrigin: options.publicOrigin, staticRoot: fileURLToPath(webDist), signal: stop.signal, ready(origin, localEntry) {
+        console.log(`\nMultiLive 房间入口：${origin}`);
+        console.log('在自动打开的房间页面创建或加入房间，选择本机主屏后访客即可申请控制。');
+        openBrowser(localEntry);
+      } });
       return;
     }
     const { provider, noOpen } = options;
@@ -32,7 +46,7 @@ async function main() {
     const providerName = provider === 'tunl' ? 'tunl.online' : 'Pinggy';
     console.log(`正在通过 ${providerName} 启动临时 HTTPS 隧道。${viewOnly
       ? '页面和信令将开放到公网，屏幕需在浏览器中授权分享。'
-      : '公网检查通过后会启动 Windows Host，请在本机确认共享主屏。'}`);
+      : '公网检查通过后会打开 MultiLive，选择本机主屏时才开始共享。'}`);
     if (provider === 'tunl') console.warn('tunl.online 为试用入口，服务商可能记录 HTTP 请求和响应，请勿用于敏感房间。');
     if (executable) console.warn('临时隧道服务商可接触网页和信令；只用于非敏感远程协助，每次控制仍须在本机批准。');
     await runPublicShare({
@@ -50,17 +64,15 @@ async function main() {
       warning(minutes) {
         console.warn(`Pinggy 临时公网入口约 ${minutes} 分钟后到期，届时本次房间会关闭。`);
       },
-      ready(origin, active, invite) {
-        console.log(invite ? `\n远控房间邀请：${invite}` : `\nMultiLive 临时公网入口：${origin}`);
+      ready(origin, active, localEntry) {
+        console.log(`\nMultiLive 临时公网入口：${origin}`);
         console.log(active === 'pinggy'
           ? '当前使用 Pinggy。免费隧道单次约 60 分钟，访客首次访问需确认提示页。'
           : '当前使用 tunl.online 临时隧道。断开或重启后，旧邀请不会迁移。');
-        if (invite) {
-          console.log('把完整邀请发给信任的观众。每次控制需在本机批准；保持管理页打开，Ctrl+C 停止共享。');
-        } else {
-          console.log('打开此地址创建房间，从「邀请成员」复制完整链接。保持此窗口运行，Ctrl+C 结束分享。');
-          if (!noOpen) openBrowser(origin);
-        }
+        console.log(localEntry
+          ? '在本机页面创建或加入房间，选择共享本机主屏。请从房间复制访客邀请，每次控制申请在房间中批准。'
+          : '打开此地址创建房间，从「邀请成员」复制完整链接。保持此窗口运行，Ctrl+C 结束分享。');
+        if (!noOpen) openBrowser(localEntry ?? origin);
       },
     });
   } catch (error) {

@@ -28,15 +28,16 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-it('starts a managed Host by default and prints the ready room invitation without opening it', async () => {
-  const invite = `${origin}/#invite=room.token`;
-  share.mockImplementation(async ({ ready }) => ready(origin, 'pinggy', invite));
+it('opens the local room entry by default and logs only the public URL', async () => {
+  const localEntry = 'http://127.0.0.1:40912/#local=private-entry-token';
+  share.mockImplementation(async ({ ready }) => ready(origin, 'pinggy', localEntry));
   process.argv = ['node', 'share-cli.ts'];
   await import('./share-cli.ts');
   expect(resolveHost).toHaveBeenCalledOnce();
   expect(share).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ provider: 'tunl', runHost: expect.any(Function) }));
-  expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`远控房间邀请：${invite}`));
-  expect(launch).not.toHaveBeenCalled();
+  expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`临时公网入口：${origin}`));
+  expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('private-entry-token'));
+  expect(launch).toHaveBeenCalledExactlyOnceWith(expect.any(String), expect.arrayContaining([localEntry]), expect.any(Object));
 });
 
 it('reports a missing Host before opening a tunnel', async () => {
@@ -81,6 +82,20 @@ it('passes the configured TURN URLs and secret to temporary sharing', async () =
     turnUrls: 'turn:turn.example.org:3478, turns:turn.example.org:5349',
     turnSecret: 'test-only-turn-secret',
   }));
+});
+
+it('prints the startup art once before the tunnel logs, even when the tunnel is retried', async () => {
+  share.mockImplementation(async ({ diagnostic, fallback }) => {
+    diagnostic('正在重试 tunl.online');
+    fallback('tunl', 'pinggy', new Error('临时入口不可用'));
+  });
+  process.argv = ['node', 'share-cli.ts', '--no-open'];
+  await import('./share-cli.ts');
+  const logs = vi.mocked(console.log).mock.calls.flat();
+  expect(logs[0]).toContain('   +----+          |');
+  expect(logs[0]).toContain('MultiLive | 多人共享台');
+  expect(logs[1]).toContain('正在通过 tunl.online');
+  expect(logs.filter((line) => typeof line === 'string' && line.includes('MultiLive | 多人共享台'))).toHaveLength(1);
 });
 
 it('allows Pinggy directly and prints its expiration reminder', async () => {
