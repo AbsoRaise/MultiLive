@@ -8,7 +8,7 @@ type Display struct {
 }
 
 func encodedSize(display Display) (width, height int) {
-	const maxWidth, maxHeight = 1280, 720
+	const maxWidth, maxHeight = 1920, 1080
 	width, height = display.Width, display.Height
 	if width > maxWidth || height > maxHeight {
 		if width*maxHeight >= height*maxWidth {

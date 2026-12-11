@@ -27,6 +27,8 @@ export type PeerDiagnostic = {
   senderTrack: MediaStreamTrackState | 'missing' | null;
   receiverTrack: MediaStreamTrackState | 'muted' | 'missing' | null;
   trace: MediaTraceSnapshot | null;
+  iceMode: RTCIceTransportPolicy;
+  canTestRoute: boolean;
 };
 export type RemoteShare = Incoming & {
   member: Member;
@@ -45,6 +47,8 @@ type PeerSlot = {
   stats: ConnectionSample | null;
   negotiationFailed?: boolean;
   connectionId: string;
+  iceMode: RTCIceTransportPolicy;
+  generation?: number;
   incoming: Incoming | null;
   requested: Request | null;
   outgoing?: Request;
@@ -167,6 +171,8 @@ export class Room {
         senderTrack: outgoing ? sender?.readyState ?? 'missing' : null,
         receiverTrack: incoming ? receiver?.readyState === 'live' && receiver.muted ? 'muted' : receiver?.readyState ?? 'missing' : null,
         trace: slot?.peer.trace.snapshot() ?? null,
+        iceMode: slot?.iceMode ?? (this.snapshot.relayOnly ? 'relay' : 'all'),
+        canTestRoute: Boolean(slot && !slot.native && !self?.nativeHost && !member.nativeHost),
       };
       diagnostics.push(diagnostic);
       if (viewing && incoming) shares.push({ ...incoming, member, stream: viewing.peer.remote, active, diagnostic,
@@ -237,7 +243,15 @@ export class Room {
         case 'signal': {
           const slot = this.sourceSlot(message.from, message.fromConnectionId);
           if (!slot) return;
-          void slot.peer.receive(message.signal).catch((error: unknown) => {
+          const { signal } = message;
+          if (signal.kind === 'reset') {
+            if (!slot.native && signal.generation > (slot.generation ?? 0)) {
+              this.replaceBrowserPeer(slot, slot.iceMode, signal.generation);
+            }
+            break;
+          }
+          if (signal.generation !== slot.generation) break;
+          void slot.peer.receive(signal).catch((error: unknown) => {
             if (this.peers.get(message.fromConnectionId) !== slot) return;
             slot.peer.trace.record(`处理远端媒体信令失败 · ${signalErrorName(error)}`);
             slot.negotiationFailed = true;
@@ -340,14 +354,18 @@ export class Room {
     this.update();
   }
 
-  private createPeer(id: string, connectionId: string, native: boolean): PeerSlot | undefined {
+  private createPeer(id: string, connectionId: string, native: boolean, replacement?: {
+    iceMode: RTCIceTransportPolicy; generation: number; previous: PeerSlot;
+  }): PeerSlot | undefined {
     if (!window.RTCPeerConnection) return;
+    const iceMode = replacement?.iceMode ?? (this.snapshot.relayOnly ? 'relay' : 'all');
+    const generation = replacement?.generation;
     try {
       const peer = new Peer(
-        { iceServers: this.iceServers, iceTransportPolicy: this.snapshot.relayOnly ? 'relay' : 'all' },
+        { iceServers: this.iceServers, iceTransportPolicy: iceMode },
         !native && this.session.memberId < id,
         () => this.self()?.shareId ? this.capture : null,
-        (signal) => this.send({ type: 'signal', to: id, toConnectionId: connectionId, signal }),
+        (signal) => this.send({ type: 'signal', to: id, toConnectionId: connectionId, signal: { ...signal, generation } }),
         () => {
           const slot = this.sourceSlot(id, connectionId);
           if (!slot || slot.peer !== peer) return;
@@ -367,10 +385,11 @@ export class Room {
           this.update({ error: '有画面暂时无法连接。' });
         },
         native ? (channel) => this.attachInputChannel(id, connectionId, channel) : undefined,
+        replacement?.previous.peer.trace.snapshot().current,
       );
       const slot: PeerSlot = {
         memberId: id, native, peer, health: new MediaHealth(), diagnostics: new ConnectionStats(), stats: null,
-        connectionId, incoming: null, requested: null, sent: 'off', applying: false,
+        connectionId, iceMode, generation, incoming: null, requested: null, sent: 'off', applying: false,
       };
       this.peers.set(connectionId, slot);
       return slot;
@@ -511,7 +530,7 @@ export class Room {
     const members = this.snapshot.members;
     const shareCount = members.filter(({ online, shareId, shareTier }) => {
       const preference = shareId ? this.preferences.get(shareId) : undefined;
-      return online && shareId && (shareTier === 'standard' || preference === 'hd' || preference === 'preview');
+      return online && shareId && (shareTier === 'standard' || preference === 'ultra' || preference === 'hd' || preference === 'preview');
     }).length;
     for (const member of members) {
       const incoming = this.incomingSlot(member.id)?.incoming;
@@ -785,6 +804,36 @@ export class Room {
     if (incoming.playbackIssue === issue) return;
     incoming.playbackIssue = issue;
     this.update();
+  }
+
+  setRelayTest(id: string, relayOnly: boolean) {
+    const diagnostic = this.snapshot.diagnostics.find(({ member }) => member.id === id);
+    const connectionId = diagnostic?.member.connectionId;
+    const slot = connectionId ? this.sourceSlot(id, connectionId) : undefined;
+    if (!this.snapshot.online || !diagnostic?.canTestRoute || !slot || (relayOnly && !this.snapshot.relayConfigured)) return false;
+    const iceMode = relayOnly ? 'relay' : 'all';
+    if (slot.iceMode === iceMode) return true;
+    // Each side uses a different parity so simultaneous switches agree on the newer connection.
+    const parity = this.session.memberId < id ? 0 : 1;
+    let generation = (slot.generation ?? 0) + 1;
+    if (generation % 2 !== parity) generation++;
+    return this.replaceBrowserPeer(slot, iceMode, generation, true);
+  }
+
+  private replaceBrowserPeer(previous: PeerSlot, iceMode: RTCIceTransportPolicy, generation: number, announce = false) {
+    const { memberId, connectionId, incoming } = previous;
+    const next = this.createPeer(memberId, connectionId, false, { iceMode, generation, previous });
+    if (!next) return false;
+    if (announce && !this.send({ type: 'signal', to: memberId, toConnectionId: connectionId, signal: { kind: 'reset', generation } })) {
+      this.peers.set(connectionId, previous);
+      next.peer.close();
+      return false;
+    }
+    previous.peer.close();
+    if (incoming) next.incoming = { shareId: incoming.shareId, wanted: incoming.wanted, applied: 'off', pending: false, rejected: false };
+    next.peer.trace.record(announce ? (iceMode === 'relay' ? '重新建立媒体连接 · 仅 TURN 中继' : '重新建立媒体连接 · 直连优先') : '对端请求重新建立媒体连接');
+    this.update();
+    return true;
   }
 
   restartMedia(id: string) {

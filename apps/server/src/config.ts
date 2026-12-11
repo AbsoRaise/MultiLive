@@ -41,17 +41,22 @@ export function readConfig(env: NodeJS.ProcessEnv, development: boolean) {
     allowsOrigin(origin: string, requestOrigin: string) {
       return allowedOrigins.has(origin) || (origins.length === 0 && origin === requestOrigin);
     },
-    iceServers(memberId: string): IceServer[] {
+    iceServers(memberId: string, roomStunUrls?: string[], roomTurnUrls?: string[], roomTurnSecret?: string): IceServer[] {
+      const roomConfigured = (roomStunUrls?.length ?? 0) + (roomTurnUrls?.length ?? 0) > 0;
+      const selectedStunUrls = roomConfigured ? roomStunUrls ?? [] : stunUrls;
+      const selectedTurnUrls = roomConfigured ? roomTurnUrls ?? [] : turnUrls;
+      const selectedTurnSecret = roomConfigured ? roomTurnSecret : turnSecret;
       const servers: IceServer[] = [];
-      if (stunUrls.length > 0) servers.push({ urls: stunUrls });
-      if (turnUrls.length > 0 && turnSecret) {
+      if (selectedStunUrls.length > 0) servers.push({ urls: selectedStunUrls });
+      if (selectedTurnUrls.length > 0 && selectedTurnSecret) {
         const expiresAt = Math.floor(Date.now() / 1000) + TURN_TTL_SECONDS;
         const username = `${expiresAt}:${memberId}`;
-        const credential = createHmac('sha1', turnSecret).update(username).digest('base64');
-        servers.push({ urls: turnUrls, username, credential });
+        const credential = createHmac('sha1', selectedTurnSecret).update(username).digest('base64');
+        servers.push({ urls: selectedTurnUrls, username, credential });
       }
       return servers;
     },
+    hasTurnSecret: Boolean(turnSecret),
   };
 }
 

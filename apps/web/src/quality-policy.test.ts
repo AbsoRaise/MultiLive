@@ -47,7 +47,13 @@ describe('quality allocation', () => {
     expect(levelTwo.get('early')?.quality).toBe('preview-low');
     expect(levelTwo.get('late')?.quality).toBe('off');
     expect(allocateQuality(standard, 3, 12).get('active')?.quality).toBe('hd-low');
+    expect(allocateQuality([flow('ultra', { wanted: 'ultra' })], 0, 9).get('ultra')?.quality).toBe('ultra');
     expect(allocateQuality(standard, 4, 12).get('active')?.quality).toBe('preview-low');
+  });
+
+  it('preserves an ultra request when bandwidth allows it and reports budget downgrades', () => {
+    expect(allocateQuality([flow('ultra', { wanted: 'ultra' })], 0, 9).get('ultra')).toEqual({ quality: 'ultra', reason: undefined });
+    expect(allocateQuality([flow('ultra', { wanted: 'ultra' })], 0, 4.5).get('ultra')).toEqual({ quality: 'hd', reason: 'budget' });
   });
 
   it('reserves bandwidth for standard previews and probes only one paused overflow', () => {

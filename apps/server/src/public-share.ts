@@ -99,7 +99,7 @@ export async function runPublicShare({ signal, ready, staticRoot, provider = 'tu
   const healthProof = randomBytes(16).toString('hex');
   // Never trust forwarded headers as the browser origin, or expose a pre-existing local server.
   let publicOrigin: string | undefined;
-  const operator = runHost && localOperator(runHost, () => publicOrigin);
+  const operator = runHost && localOperator(runHost, () => publicOrigin, true);
   const { app, warnTunnelExpiration } = await buildServer({
     ...config, allowsOrigin: (origin) => origin === publicOrigin,
   }, staticRoot, healthProof, operator?.config);

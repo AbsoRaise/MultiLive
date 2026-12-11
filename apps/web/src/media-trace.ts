@@ -192,8 +192,9 @@ export function signalErrorName(error: unknown) {
 export class MediaTrace {
   private started = performance.now();
   private current = newAttempt();
-  private previous: MediaAttempt | null = null;
   private revision = 0;
+
+  constructor(private previous: MediaAttempt | null = null) {}
 
   get generation() { return this.revision; }
 

@@ -91,7 +91,7 @@ func Stream(ctx context.Context, encoderPath string, display Display, onFrame fu
 }
 
 func ffmpegArgs(display Display) []string {
-	const rate = "15"
+	const rate = "30"
 	width, height := encodedSize(display)
 	return []string{
 		"-hide_banner", "-loglevel", "error", "-nostdin",
@@ -100,7 +100,7 @@ func ffmpegArgs(display Display) []string {
 		"-video_size", fmt.Sprintf("%dx%d", display.Width, display.Height), "-i", "desktop",
 		"-map", "0:v:0", "-an", "-vf", fmt.Sprintf("scale=%d:%d,setsar=1", width, height),
 		"-r", rate, "-c:v", "libvpx", "-pix_fmt", "yuv420p",
-		"-deadline", "realtime", "-cpu-used", "6", "-lag-in-frames", "0", "-g", "30", "-b:v", "1500k",
+		"-deadline", "realtime", "-cpu-used", "6", "-lag-in-frames", "0", "-g", "60", "-b:v", "6000k",
 		"-flush_packets", "1", "-f", "ivf", "pipe:1",
 	}
 }

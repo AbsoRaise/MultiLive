@@ -3,7 +3,15 @@ import { z } from 'zod';
 const id = z.string().uuid();
 const token = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const name = z.string().trim().min(1).max(32);
-export const createBody = z.object({ name });
+const iceUrl = z.string().trim().min(1).max(512).regex(/^(stun|stuns|turn|turns):(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d{1,5})?(\?transport=(udp|tcp))?$/i).refine((value) => !value.toLowerCase().includes('?transport=') || /^(turn|turns):/i.test(value));
+export const createBody = z.object({
+  name,
+  stunUrls: z.array(iceUrl).max(4).default([]),
+  turnUrls: z.array(iceUrl).max(4).default([]),
+  turnSecret: z.string().min(1).max(512).optional(),
+}).refine(({ stunUrls, turnUrls }) => stunUrls.every((url) => url.startsWith('stun:') || url.startsWith('stuns:')) &&
+  turnUrls.every((url) => url.startsWith('turn:') || url.startsWith('turns:')))
+  .refine(({ turnUrls, turnSecret }) => turnUrls.length === 0 || Boolean(turnSecret), { message: 'TURN_SECRET is required for room TURN URLs.' });
 export const joinBody = z.object({ name, inviteToken: token, nativeHost: z.literal(true).optional() });
 
 const description = z.object({ type: z.enum(['offer', 'answer']), sdp: z.string().min(1).max(96_000) });
@@ -13,12 +21,14 @@ const candidate = z.object({
   sdpMLineIndex: z.int().min(0).max(128).nullable().optional(),
   usernameFragment: z.string().max(256).nullable().optional(),
 });
+const generation = z.int().positive();
 const signal = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('description'), description }),
-  z.object({ kind: z.literal('candidate'), candidate }),
+  z.object({ kind: z.literal('description'), description, generation: generation.optional() }),
+  z.object({ kind: z.literal('candidate'), candidate, generation: generation.optional() }),
+  z.object({ kind: z.literal('reset'), generation }),
 ]);
 
-const quality = z.enum(['off', 'preview-low', 'preview', 'hd-low', 'hd']);
+const quality = z.enum(['off', 'preview-low', 'preview', 'hd-low', 'hd', 'ultra']);
 const qualityReason = z.enum(['pressure', 'budget', 'unsupported']);
 const target = { to: id, toConnectionId: id };
 const subscription = { ...target, shareId: id, requestId: z.int().positive() };

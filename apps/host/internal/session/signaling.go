@@ -140,7 +140,7 @@ func dialRoom(ctx context.Context, c Credentials) (*websocket.Conn, error) {
 func subscriptionProfile(requested string) (quality, reason string) {
 	switch requested {
 	case "off": return "off", ""
-	case "preview-low", "preview", "hd-low", "hd": return "hd-low", "unsupported"
+	case "preview-low", "preview", "hd-low", "hd", "ultra": return "ultra", ""
 	default: return "", ""
 	}
 }

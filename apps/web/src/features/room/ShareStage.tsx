@@ -36,12 +36,12 @@ export function ShareStage({ room, shares, chat, danmaku, self, local, nativeSha
     document.addEventListener('fullscreenchange', syncFullscreen);
     return () => document.removeEventListener('fullscreenchange', syncFullscreen);
   }, [room]);
-  const visible = shares.filter((share) => share.member.shareTier !== 'overflow' || share.wanted !== 'off').map(remoteShareView);
-  const available = shares.filter((share) => share.member.shareTier === 'overflow' && share.wanted === 'off');
-  const pinned = visible.filter((view) => view.remote?.wanted === 'hd');
-  if (local) visible.push({ id: self.shareId ?? self.id, member: self, label: '我的预览', detail: captureLabel(local), stream: local, active: true });
-  const focused = visible.find((view) => view.id === selected) ?? pinned[0] ?? visible[0];
-  const players: ShareView[] = layout === 'grid' ? visible : focused ? [focused, ...pinned.filter((view) => view !== focused)] : [];
+  const previews: ShareView[] = shares.map(remoteShareView);
+  if (local) previews.push({ id: self.shareId ?? self.id, member: self, label: '我的预览', detail: captureLabel(local), stream: local, active: true });
+  const visible = previews.filter((view) => !view.onDemand);
+  const hdCount = visible.filter((view) => view.remote?.wanted === 'hd' || view.remote?.wanted === 'ultra').length;
+  const focused = visible.find((view) => view.id === selected) ?? visible[0];
+  const players = layout === 'grid' ? visible : focused ? [focused] : [];
   const viewing = fullscreen ? players.find((view) => view.id === fullscreen) : layout === 'focus' ? focused : undefined;
   const watching = viewing?.remote && viewing.active && viewing.remote.diagnostic.connection.state === 'connected' ? viewing : undefined;
   const audioTrack = watching?.stream.getAudioTracks().find((track) => track.readyState === 'live' && !track.muted);
@@ -50,7 +50,7 @@ export function ShareStage({ room, shares, chat, danmaku, self, local, nativeSha
   return <section className="stage" aria-label="观看区">
     <audio ref={audio} data-testid="focused-audio" hidden/>
     <div className="stage-heading">
-      <div className="stage-title"><Icon name="monitor" size={19}/><h2>共享画面</h2><span>{visible.length + Number(nativeSharing)} 路</span></div>
+      <div className="stage-title"><Icon name="monitor" size={19}/><h2>共享画面</h2><span>{previews.length + Number(nativeSharing)} 路</span></div>
       <div className="layout-toggle" role="group" aria-label="画面布局">
         <button type="button" aria-label="主画面布局" title="主画面布局" aria-pressed={layout === 'focus'} onClick={() => setLayout('focus')}><Icon name="focus" size={17}/></button>
         <button type="button" aria-label="网格布局" title="网格布局" aria-pressed={layout === 'grid'} onClick={() => setLayout('grid')}><Icon name="grid" size={17}/></button>
@@ -68,18 +68,15 @@ export function ShareStage({ room, shares, chat, danmaku, self, local, nativeSha
     <section className="preview-section" aria-label="缩略画面">
       <div className="preview-heading">
         <h3>全部画面</h3>
-        <span><span>共享画面 {shareCount}/{STANDARD_SHARES}{overflowCount > 0 && ` + ${overflowCount} 路超额`}</span>{pinned.length > 0 && <><i/><span>已为我选择 {pinned.length} 路高清</span></>}</span>
+        <span><span>共享画面 {shareCount}/{STANDARD_SHARES}{overflowCount > 0 && ` + ${overflowCount} 路超额`}</span>{hdCount > 0 && <><i/><span>已为我选择 {hdCount} 路高清或超清</span></>}</span>
       </div>
-      {visible.length > 0 && <div className="thumbnails">
-        {visible.map((view) => <ShareThumbnail key={view.id} view={view} selected={layout === 'focus' && focused?.id === view.id} onSelect={() => { setSelected(view.id); setLayout('focus'); }}/>)}
+      {previews.length > 0 && <div className="thumbnails">
+        {previews.map((view) => <ShareThumbnail key={view.id} view={view} selected={layout === 'focus' && focused?.id === view.id} onSelect={() => {
+          if (view.onDemand) room?.setQuality(view.member.id, 'preview');
+          setSelected(view.id);
+          if (!view.onDemand) setLayout('focus');
+        }}/>)}
       </div>}
     </section>
-    {available.length > 0 && <section className="overflow-list" aria-label="可选的超额共享">
-      <span>可选的超额共享</span>
-      {available.map(({ shareId, member }) => <button type="button" key={shareId} className="button" onClick={() => {
-        room?.setQuality(member.id, 'preview');
-        setSelected(shareId);
-      }}>观看 {member.name}</button>)}
-    </section>}
   </section>;
 }

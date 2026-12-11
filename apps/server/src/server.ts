@@ -72,6 +72,9 @@ type Room = {
   lastShareOrder: number;
   chat: ChatMessage[];
   members: Map<string, RoomMember>;
+  stunUrls: string[];
+  turnUrls: string[];
+  turnSecret?: string;
 };
 
 function send(socket: WebSocket, message: ServerMessage) {
@@ -294,7 +297,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
             member.adminFallback = { id, connectionId: connection.id, expires: performance.now() + ADMIN_FALLBACK_TTL_MS, timer };
             sendNativeState(member);
           } else {
-            const reason = operator.allowAdminFallback ? '管理员共享未能启动，请查看启动终端。' : '临时隧道不支持管理员回退，请从普通桌面启动。';
+            const reason = operator.allowAdminFallback ? '管理员共享未能启动，请查看启动终端。' : '当前模式不支持管理员回退，请从普通桌面启动。';
             stopNative(room, member, `Windows 未提供普通权限关联令牌。${reason}`);
           }
           return;
@@ -380,7 +383,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     return reply.header('Cache-Control', 'no-store').send(access);
   });
 
-  function createRoom(name: string) {
+  function createRoom(name: string, stunUrls: string[], turnUrls: string[], turnSecret?: string) {
     if (rooms.size >= MAX_ROOMS) return;
     const room: Room = {
       id: randomUUID(),
@@ -389,6 +392,9 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
       lastShareOrder: 0,
       chat: [],
       members: new Map(),
+      stunUrls,
+      turnUrls,
+      turnSecret,
     };
     rooms.set(room.id, room);
     return { ...addMember(room, name), inviteToken: room.inviteToken };
@@ -396,8 +402,13 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
 
   app.post('/api/rooms', postOptions, async (request, reply) => {
     const parsed = createBody.safeParse(request.body);
-    if (!parsed.success) return reply.code(400).send({ message: 'Invalid room creation request.' });
-    const session = createRoom(parsed.data.name);
+    if (!parsed.success) {
+      const turnSecretMissing = parsed.error.issues.some(({ message }) => message === 'TURN_SECRET is required for room TURN URLs.');
+      return reply.code(400).send({ message: turnSecretMissing
+        ? '配置 TURN 地址时，请在高级设置中填写与 coturn 匹配的 TURN 共享密钥。'
+        : 'Invalid room creation request.' });
+    }
+    const session = createRoom(parsed.data.name, parsed.data.stunUrls, parsed.data.turnUrls, parsed.data.turnSecret);
     if (!session) return reply.code(503).send({ message: 'Too many active rooms.' });
     return reply.code(201).header('Cache-Control', 'no-store').send(session);
   });
@@ -499,7 +510,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
           clearTimeout(helloTimer);
           native.connection = { id: randomUUID(), socket };
           session = { room, member, native };
-          broadcastMembers(room, { socket, iceServers: config.iceServers(member.id), tunnelMinutes });
+          broadcastMembers(room, { socket, iceServers: config.iceServers(member.id, room.stunUrls, room.turnUrls, room.turnSecret), tunnelMinutes });
           return;
         }
         const member = room && Array.from(room.members.values()).find((entry) =>
@@ -518,7 +529,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
         member.connection = { id: randomUUID(), socket };
         session = { room, member, local };
         previous?.close(4001, 'Session replaced');
-        broadcastMembers(room, { socket, iceServers: config.iceServers(member.id), tunnelMinutes, nativeAvailable: local });
+        broadcastMembers(room, { socket, iceServers: config.iceServers(member.id, room.stunUrls, room.turnUrls, room.turnSecret), tunnelMinutes, nativeAvailable: local });
         if (local) sendNativeState(member);
         return;
       }
@@ -690,8 +701,10 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
 
           const source = { from: member.id, fromConnectionId: connection.id };
           if (message.type === 'signal') {
-            if ((native || member.nativeHost) && (target.native?.connection === targetConnection || target.nativeHost)) break;
+            const targetNative = target.native?.connection === targetConnection || target.nativeHost;
+            if ((native || member.nativeHost) && targetNative) break;
             if (target.native?.connection === targetConnection && !target.share) break;
+            if (message.signal.generation !== undefined && (native || member.nativeHost || targetNative)) break;
             send(targetConnection.socket, { type: 'signal', ...source, signal: message.signal });
             break;
           }

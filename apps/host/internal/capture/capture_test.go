@@ -8,9 +8,9 @@ func TestEncodedSize(t *testing.T) {
 		width, height         int
 		wantWidth, wantHeight int
 	}{
-		{"full HD", 1920, 1080, 1280, 720},
-		{"ultrawide", 3440, 1440, 1280, 534},
-		{"portrait", 1080, 1920, 404, 720},
+		{"full HD", 1920, 1080, 1920, 1080},
+		{"ultrawide", 3440, 1440, 1920, 802},
+		{"portrait", 1080, 1920, 606, 1080},
 		{"odd dimensions", 1279, 719, 1278, 718},
 		{"smaller display", 640, 480, 640, 480},
 	} {

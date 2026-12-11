@@ -97,6 +97,82 @@ describe('rooms and signaling', () => {
     return { sessions, peers };
   }
 
+  it('stores room ICE URLs and creates per-member temporary TURN credentials', async () => {
+    const serviceSecret = 'service-default-secret';
+    const secret = 'room-specific-turn-secret';
+    await setup({ TURN_SECRET: serviceSecret });
+    const created = await app.inject({ method: 'POST', url: '/api/rooms', payload: {
+      name: 'ICE room', stunUrls: ['stun:room.example:3478'], turnUrls: ['turn:relay.example:3478?transport=udp'], turnSecret: secret,
+    } });
+    expect(created.statusCode).toBe(201);
+    const owner = created.json<Session & { inviteToken: string }>();
+    expect(JSON.stringify(owner)).not.toContain(secret);
+    const guest = (await join(owner, owner.inviteToken)).json<Session>();
+    const first = await authenticate(owner);
+    const second = await authenticate(guest);
+    for (const welcome of [first.welcome, second.welcome]) {
+      expect(welcome.iceServers).toEqual([
+        { urls: ['stun:room.example:3478'] },
+        { urls: ['turn:relay.example:3478?transport=udp'], username: expect.any(String), credential: expect.any(String) },
+      ]);
+      expect(JSON.stringify(welcome)).not.toContain(secret);
+    }
+    expect(first.welcome.iceServers[1].username).not.toBe(second.welcome.iceServers[1].username);
+    await first.socket.close();
+    await second.socket.close();
+  });
+
+  it('prefers a TURN shared secret configured in the room over the server default', async () => {
+    const serviceSecret = 'service-default-secret';
+    const roomSecret = 'room-specific-turn-secret';
+    await setup({ TURN_SECRET: serviceSecret });
+    const created = await app.inject({ method: 'POST', url: '/api/rooms', payload: {
+      name: 'Private key room', turnUrls: ['turn:relay.example:3478'], turnSecret: roomSecret,
+    } });
+    expect(created.statusCode).toBe(201);
+    expect(created.body).not.toContain(roomSecret);
+    const owner = await authenticate(created.json());
+    const [relay] = owner.welcome.iceServers;
+    expect(relay.credential).toBe(createHmac('sha1', roomSecret).update(relay.username!).digest('base64'));
+    expect(JSON.stringify(owner.welcome)).not.toContain(roomSecret);
+    expect(relay.credential).not.toBe(createHmac('sha1', serviceSecret).update(relay.username!).digest('base64'));
+    await owner.socket.close();
+  });
+
+  it('rejects TURN URLs without a room TURN secret or configured server default', async () => {
+    const response = await app.inject({ method: 'POST', url: '/api/rooms', payload: {
+      name: 'No secret', turnUrls: ['turn:relay.example:3478'],
+    } });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().message).toContain('TURN 共享密钥');
+  });
+
+  it('rejects embedded ICE credentials and wrong URL schemes', async () => {
+    const embedded = await app.inject({ method: 'POST', url: '/api/rooms', payload: {
+      name: 'Bad', turnUrls: ['turn:user:password@relay.example:3478'],
+    } });
+    const wrong = await app.inject({ method: 'POST', url: '/api/rooms', payload: {
+      name: 'Bad', stunUrls: ['turn:relay.example:3478'],
+    } });
+    expect(embedded.statusCode).toBe(400);
+    expect(wrong.statusCode).toBe(400);
+    await app.close();
+    await setup({ TURN_SECRET: 'server-test-secret' });
+    const validTurn = await app.inject({ method: 'POST', url: '/api/rooms', payload: {
+      name: 'Valid TURN', turnUrls: ['turn:relay.example:3478?transport=udp'], turnSecret: 'server-test-secret',
+    } });
+    expect(validTurn.statusCode).toBe(201);
+  });
+
+  it('uses configured defaults when room ICE URLs are omitted', async () => {
+    await app.close();
+    await setup({ STUN_URLS: 'stun:default.example:3478' });
+    const session = await create();
+    const peer = await authenticate(session);
+    expect(peer.welcome.iceServers).toEqual([{ urls: ['stun:default.example:3478'] }]);
+    await peer.socket.close();
+  });
+
   it('only enables native joining on trusted deployments and requires a real invite', async () => {
     const room = await create();
     const attempt = (roomId: string, inviteToken: string) => app.inject({ method: 'POST', url: `/api/rooms/${roomId}/join`,

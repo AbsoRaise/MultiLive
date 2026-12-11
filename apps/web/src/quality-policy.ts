@@ -39,8 +39,8 @@ export class PressureGate {
   }
 }
 
-export const qualityRank: Record<Quality, number> = { off: 0, 'preview-low': 1, preview: 2, 'hd-low': 3, hd: 4 };
-const budgetMbps: Record<Quality, number> = { off: 0, 'preview-low': .22, preview: .45, 'hd-low': 2.5, hd: 4 };
+export const qualityRank: Record<Quality, number> = { off: 0, 'preview-low': 1, preview: 2, 'hd-low': 3, hd: 4, ultra: 5 };
+const budgetMbps: Record<Quality, number> = { off: 0, 'preview-low': .22, preview: .45, 'hd-low': 2.5, hd: 4, ultra: 6 };
 export const DEFAULT_BUDGET = { inbound: 12, outbound: 9 };
 
 export type Flow = { id: string; tier: ShareTier; order: number; wanted: Quality; current: Quality };
@@ -72,7 +72,7 @@ export function allocateQuality(flows: Flow[], level: number, maxMbps: number, o
     }
     let reason: QualityReason | undefined = quality !== f.wanted ? 'pressure' : undefined;
     if (budgetMbps[quality] > Math.max(0, available - reservation) + .0001) {
-      const affordable = (['hd', 'hd-low', 'preview', 'preview-low', 'off'] as const).find((option) =>
+      const affordable = (['ultra', 'hd', 'hd-low', 'preview', 'preview-low', 'off'] as const).find((option) =>
         qualityRank[option] <= qualityRank[quality] && budgetMbps[option] <= Math.max(0, available - reservation) + .0001)!;
       quality = affordable;
       reason = 'budget';

@@ -26,7 +26,7 @@ func TestFFmpegArgsCaptureOnlyPrimaryRegion(t *testing.T) {
 		t.Fatalf("expected one desktop input, got %v", args)
 	}
 	for _, pair := range [][2]string{
-		{"-f", "gdigrab"}, {"-framerate", "15"}, {"-video_size", "3440x1440"},
+		{"-f", "gdigrab"}, {"-framerate", "30"}, {"-video_size", "3440x1440"},
 		{"-offset_x", "0"}, {"-offset_y", "0"},
 	} {
 		index := slices.Index(args[:source], pair[0])
@@ -36,7 +36,7 @@ func TestFFmpegArgsCaptureOnlyPrimaryRegion(t *testing.T) {
 	}
 	output := args[source+2:]
 	for _, pair := range [][2]string{
-		{"-vf", "scale=1280:534,setsar=1"}, {"-c:v", "libvpx"}, {"-f", "ivf"},
+		{"-vf", "scale=1920:802,setsar=1"}, {"-c:v", "libvpx"}, {"-b:v", "6000k"}, {"-f", "ivf"},
 	} {
 		index := slices.Index(output, pair[0])
 		if index == -1 || output[index+1] != pair[1] {

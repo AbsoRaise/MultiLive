@@ -6,9 +6,7 @@ import type { ClientMessage, LocalAccess, ServerMessage, Session } from '@multi-
 import type { ManagedHostRoom } from './remote-share.ts';
 import { runPublicShare } from './public-share.ts';
 import { verifyPublicHealth, verifySignalUpgrade } from './public-probe.ts';
-import { localOperator, MissingLinkedTokenError } from './local-operator.ts';
-import { buildServer } from './server.ts';
-import { readConfig } from './config.ts';
+import { MissingLinkedTokenError } from './local-operator.ts';
 
 const openers = vi.hoisted(() => ({
   tunl: vi.fn(async () => { throw new Error('tunl test unavailable'); }),
@@ -37,6 +35,7 @@ describe('public share', () => {
     expiresAt?: number;
     turnUrls?: string;
     turnSecret?: string;
+    provider?: 'tunl' | 'pinggy';
     runHost?: Parameters<typeof runPublicShare>[0]['runHost'];
   } = {}) {
     const control = new AbortController();
@@ -70,7 +69,7 @@ describe('public share', () => {
     const warning = vi.fn();
     ready.mockImplementationOnce(published.resolve);
     const completion = runPublicShare({
-      signal: control.signal, ready, providers: [{ name: 'pinggy', ...proxy }], warning, stunUrls: 'stun:stun.example.org:3478',
+      signal: control.signal, ready, providers: [{ name: options.provider ?? 'pinggy', ...proxy }], warning, stunUrls: 'stun:stun.example.org:3478',
       turnUrls: options.turnUrls, turnSecret: options.turnSecret, runHost: options.runHost,
     });
     void completion.catch(() => undefined);
@@ -482,38 +481,22 @@ describe('public share', () => {
     await run.completion;
   });
 
-  it('does not offer administrator fallback through a temporary tunnel', async () => {
-    const runHost = vi.fn(async (_host: ManagedHostRoom) => { throw new MissingLinkedTokenError(); });
-    const run = harness({ runHost });
-    await run.published.promise;
-    const entry = new URL(run.ready.mock.calls[0][2]);
-    const token = new URLSearchParams(entry.hash.slice(1)).get('local');
-    const access = await (await post(entry.origin, '/api/local-access', { token })).json() as LocalAccess;
-    const session = await (await post(entry.origin, '/api/rooms', { name: '共享者' })).json() as Session;
-    const browser = await connect(entry.origin, entry.origin, session, access.accessToken);
-    browser.send({ type: 'native_start' });
-    await expect.poll(() => browser.events.at(-1)).toMatchObject({ type: 'native_status', phase: 'idle', error: expect.stringContaining('临时隧道') });
-    expect(browser.events.every((event) => !('adminFallbackId' in event))).toBe(true);
-    expect(runHost.mock.calls[0][0].allowAdminFallback).toBeUndefined();
-    browser.send({ type: 'native_start', adminFallbackId: randomUUID() });
-    await expect.poll(() => browser.events.at(-1)).toMatchObject({ error: expect.stringContaining('已失效') });
-    expect(runHost).toHaveBeenCalledOnce();
-    run.control.abort();
-    await run.completion;
-  });
-
-  it('requires a fresh, single-use confirmation from the original local connection', async () => {
+  it.each(['tunl', 'pinggy'] as const)('requires single-use local confirmation for administrator fallback on %s', async (provider) => {
     const runHost = vi.fn(async (host: ManagedHostRoom) => {
       if (!host.allowAdminFallback) throw new MissingLinkedTokenError();
+      const worker = await connect(host.signalOrigin, host.signalOrigin, host.session, undefined, true);
+      worker.send({ type: 'sharing', sharing: true });
+      await expect.poll(() => worker.events.some((event) => event.type === 'members' &&
+        event.members.some((member) => member.id === host.session.memberId && member.sharing))).toBe(true);
       host.ready(true);
       await new Promise<void>((resolve) => host.signal.addEventListener('abort', () => resolve(), { once: true }));
     });
-    const operator = localOperator(runHost, () => publicOrigin, true);
-    const { app } = await buildServer(readConfig({ REMOTE_CONTROL: '1', PUBLIC_ORIGINS: publicOrigin }, false), undefined, undefined, operator.config);
-    const regular = await app.listen({ host: '127.0.0.1', port: 0 });
+    const run = harness({ provider, runHost });
     try {
-      await operator.listen(app.server);
-      const entry = new URL(operator.entryURL());
+      await run.published.promise;
+      expect(run.ready.mock.calls[0][1]).toBe(provider);
+      const regular = await run.local.promise;
+      const entry = new URL(run.ready.mock.calls[0][2]);
       const local = entry.origin;
       const token = new URLSearchParams(entry.hash.slice(1)).get('local');
       const access = await (await post(local, '/api/local-access', { token })).json() as LocalAccess;
@@ -553,7 +536,10 @@ describe('public share', () => {
 
       const accepted = await offer();
       sendConfirmation(accepted);
-      await expect.poll(() => latestStatus()?.administrator).toBe(true);
+      await expect.poll(latestStatus).toMatchObject({ phase: 'sharing', administrator: true });
+      const publicMembers = () => guest.events.filter((event) => event.type === 'members').at(-1)?.members;
+      await expect.poll(publicMembers).toMatchObject([expect.objectContaining({ id: owner.memberId, sharing: true }), expect.objectContaining({ id: viewer.memberId })]);
+      expect(guest.events.every(({ type }) => type !== 'native_status')).toBe(true);
       expect(runHost).toHaveBeenCalledTimes(4);
       expect(runHost.mock.calls.map(([host]) => host.allowAdminFallback)).toEqual([undefined, undefined, undefined, true]);
       sendConfirmation(accepted);
@@ -563,8 +549,8 @@ describe('public share', () => {
       await expect.poll(latestStatus).toEqual({ type: 'native_status', phase: 'idle' });
       expect(runHost.mock.calls[3][0].signal.aborted).toBe(true);
     } finally {
-      for (const socket of app.websocketServer.clients) socket.terminate();
-      await Promise.all([app.close(), operator.close()]);
+      run.control.abort();
+      await run.completion;
     }
   });
 

@@ -1,11 +1,15 @@
 import type { Quality, Signal } from '@multi-live/protocol';
 import { MediaTrace, signalErrorName } from './media-trace';
+import type { MediaAttempt } from './media-trace';
+
+type NegotiationSignal = Exclude<Signal, { kind: 'reset' }>;
 
 const limits = {
   'preview-low': { width: 216, height: 122, fps: 30, bps: 220_000 },
   preview: { width: 320, height: 180, fps: 30, bps: 450_000 },
   'hd-low': { width: 1920, height: 1080, fps: 12, bps: 2_500_000 },
   hd: { width: 1920, height: 1080, fps: 30, bps: 4_000_000 },
+  ultra: { width: 1920, height: 1080, fps: 30, bps: 6_000_000 },
 };
 
 export function encodingFor(quality: Exclude<Quality, 'off'>, { width = 1920, height = 1080 }: MediaTrackSettings) {
@@ -21,7 +25,7 @@ export function encodingFor(quality: Exclude<Quality, 'off'>, { width = 1920, he
 export class Peer {
   readonly pc: RTCPeerConnection;
   readonly remote = new MediaStream();
-  readonly trace = new MediaTrace();
+  readonly trace: MediaTrace;
   private queue: Promise<unknown> = Promise.resolve();
   private pendingIce: RTCIceCandidateInit[] = [];
   private ignoreOffer = false;
@@ -32,11 +36,13 @@ export class Peer {
     configuration: RTCConfiguration,
     private readonly initiator: boolean,
     private readonly capture: () => MediaStream | null,
-    private readonly signal: (signal: Signal) => boolean,
+    private readonly signal: (signal: NegotiationSignal) => boolean,
     notify: () => void,
     problem: () => void,
     private readonly nativeInputChannel?: (channel: RTCDataChannel) => void,
+    previousAttempt?: MediaAttempt,
   ) {
+    this.trace = new MediaTrace(previousAttempt);
     this.pc = new RTCPeerConnection(configuration);
     this.pc.ondatachannel = ({ channel }) => {
       if (this.nativeInputChannel && !this.closed) this.nativeInputChannel(channel);
@@ -153,7 +159,7 @@ export class Peer {
 
   resetQuality() { void this.setQuality('off').catch(() => undefined); }
 
-  receive(message: Signal) {
+  receive(message: NegotiationSignal) {
     return this.enqueue(async () => {
       if (message.kind === 'candidate') {
         const { candidate } = message;

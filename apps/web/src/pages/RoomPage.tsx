@@ -183,7 +183,8 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
     </footer>
 
     {inviteOpen && link && <InviteDialog link={link} initialQr={inviteOpen === 'qr'} onClose={() => setInviteOpen(null)}/>}
-    {diagnostics && <ConnectionDiagnostics state={state} focusMember={diagnostics.memberId} onClose={() => setDiagnostics(null)}/>}
+    {diagnostics && <ConnectionDiagnostics state={state} focusMember={diagnostics.memberId} onClose={() => setDiagnostics(null)}
+      onSetRelayTest={(memberId, relayOnly) => connection?.setRelayTest(memberId, relayOnly) ?? false}/>}
     {danmakuOpen && <DanmakuSettings preferences={danmaku} onChange={updateDanmaku} onClose={() => setDanmakuOpen(false)}/>}
     {sourceOpen && <Modal title="选择共享来源" icon="share" onClose={() => setSourceOpen(false)}>
       <p>浏览器来源仅供观看。本机主屏共享后，访客可以申请控制，每次都须由你允许。</p>

@@ -19,6 +19,7 @@ export type ShareView = {
   detail: string;
   stream: MediaStream;
   active: boolean;
+  onDemand?: boolean;
   remote?: RemoteShare;
 };
 
@@ -58,18 +59,21 @@ function StreamVideo({ stream, active, testId, onPlayback, onAspectRatio, videoR
 
 export function remoteShareView(share: RemoteShare): ShareView {
   const { active, diagnostic } = share;
+  const onDemand = share.member.shareTier === 'overflow' && share.wanted === 'off';
   const limited = share.restriction === 'pressure' || share.restriction === 'budget' || share.senderReason === 'pressure' || share.senderReason === 'budget';
   let detail = '动态缩略';
   if (diagnostic.connection.state !== 'connected') detail = mediaConnectionStatus(diagnostic.connection);
   else if (diagnostic.videoStatus) detail = diagnostic.videoStatus;
-  else if (share.member.nativeHost && active) detail = 'Windows 主屏 · 固定画质';
+  else if (share.member.nativeHost && active) detail = 'Windows 主屏 · 固定 1080p30';
   else if (share.rejected) detail = '未能切换 · 保持当前画面';
-  else if (limited && share.wanted === 'hd' && share.applied !== 'hd' && share.applied !== 'hd-low') detail = '暂缓高清 · 继续播放缩略图';
-  else if (share.pending && !limited && share.wanted === 'hd') detail = '正在升至高清';
-  else if (share.applied === 'hd') detail = '高清档';
-  else if (share.applied === 'hd-low') detail = '高清 · 降帧保护';
+  else if (limited && share.wanted !== 'preview' && share.applied !== 'ultra' && share.applied !== 'hd' && share.applied !== 'hd-low') detail = `暂缓${share.wanted === 'ultra' ? '超清' : '高清'} · 继续播放缩略图`;
+  else if (share.pending && !limited && share.wanted !== 'preview') detail = `正在升至${share.wanted === 'ultra' ? '超清' : '高清'}`;
+  else if (share.applied === 'ultra') detail = share.wanted === 'ultra' ? '超清 · 1080p 30fps' : '实际画质 · 超清 1080p 30fps';
+  else if (share.applied === 'hd') detail = share.wanted === 'hd' ? '高清 · 1080p 30fps' : '实际画质 · 高清 1080p 30fps';
+  else if (share.applied === 'hd-low') detail = share.wanted === 'ultra' ? '实际画质 · 高清降帧保护' : '高清 · 降帧保护';
   else if (share.applied === 'preview-low') detail = '省带宽缩略图';
-  return { id: share.shareId, member: share.member, label: share.member.name, detail, stream: share.stream, active, remote: share };
+  return { id: share.shareId, member: share.member, label: share.member.name, detail: onDemand ? '超额共享 · 按需加载' : detail,
+    stream: share.stream, active, onDemand, remote: share };
 }
 
 export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenActive, onEnableAudio, tunnelMinutes, chatOverlay, danmaku }: {
@@ -84,8 +88,8 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
   const video = useRef<HTMLVideoElement>(null);
   const { member, remote, active, stream } = view;
   const rotateHint = useFullscreenOrientation(fullscreenActive, active && (aspectRatio ?? 0) > 1);
-  const pinned = remote?.wanted === 'hd';
-  const hd = active && (remote?.applied === 'hd' || remote?.applied === 'hd-low');
+  const pinned = remote?.wanted === 'hd' || remote?.wanted === 'ultra';
+  const hd = active && (remote?.applied === 'hd' || remote?.applied === 'hd-low' || remote?.applied === 'ultra');
   const dimensions = active && aspectRatio ? { '--frame-ratio': aspectRatio } as CSSProperties : undefined;
   const connection = remote?.diagnostic.connection;
   const loading = remote ? shouldShowVideoLoader(remote.diagnostic.connection, remote) : false;
@@ -121,7 +125,11 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
       <div className="player-caption"><strong title={view.label}>{view.label}</strong><span>{view.detail}</span></div>
       <div className="player-actions">
         {room && remote && <RemoteControlButton share={remote} room={room}/>}
-        {remote && !remote.member.nativeHost && <button type="button" className={`quality-button${pinned ? ' quality-on' : ''}`} aria-label={`画质 ${member.name}：${pinned ? '高清' : '流畅'}`} title={fullscreenActive ? '全屏时优先请求高清' : pinned ? '切换到流畅' : '切换到高清'} disabled={fullscreenActive} onClick={() => room?.setQuality(member.id, pinned ? 'preview' : 'hd')}>{pinned ? '高清' : '流畅'}</button>}
+        {remote && !remote.member.nativeHost && <label className="quality-select-label" aria-label={`画质 ${member.name}`}>
+          <select className="quality-select" aria-label={`画质 ${member.name}`} title={fullscreenActive ? '全屏时优先请求超清' : '选择接收画质'} value={remote.wanted === 'ultra' ? 'ultra' : remote.wanted === 'hd' ? 'hd' : 'preview'} disabled={fullscreenActive}
+            onChange={(event) => room?.setQuality(member.id, event.target.value as 'preview' | 'hd' | 'ultra')}>
+            <option value="preview">流畅</option><option value="hd">高清</option><option value="ultra">超清</option>
+          </select></label>}
         {onEnableAudio && <button type="button" className="quality-button" onClick={onEnableAudio}><Icon name="volume" size={15}/>启用声音</button>}
         {(active || fullscreenActive) && <button type="button" className="icon-button player-icon" aria-label={fullscreenActive ? '退出全屏' : '全屏'} title={fullscreenActive ? '退出全屏' : '全屏'} onClick={() => void fullscreen()}><Icon name="fullscreen" size={16}/></button>}
         {remote?.member.shareTier === 'overflow' && <button type="button" className="icon-button player-icon" aria-label="停止观看" title="停止观看超额画面" onClick={() => room?.setQuality(member.id, 'off')}><Icon name="close" size={16}/></button>}
@@ -136,14 +144,18 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
 }
 
 export function ShareThumbnail({ view, selected, onSelect }: { view: ShareView; selected: boolean; onSelect: () => void }) {
-  const pinned = view.remote?.wanted === 'hd';
-  return <button type="button" className={`thumbnail${selected ? ' thumbnail-current' : ''}`} aria-pressed={selected} aria-label={`查看 ${view.label}`} onClick={onSelect}>
+  const { onDemand } = view;
+  const hd = view.remote?.wanted === 'hd' || view.remote?.wanted === 'ultra';
+  return <button type="button" className={`thumbnail${selected ? ' thumbnail-current' : ''}`} aria-pressed={onDemand ? undefined : selected}
+    aria-label={`${onDemand ? '观看' : '查看'} ${view.label}`} onClick={onSelect}>
     <span className="thumb-art">
-      <StreamVideo stream={view.stream} active={view.active} testId={view.remote ? 'remote-thumbnail' : 'local-thumbnail'}/>
-      {!view.active && <span className="player-placeholder"><Icon name="monitor" size={19}/></span>}
-      {(pinned || selected) && <span className="thumb-badge">{pinned ? '高清' : '主画面'}</span>}
+      {onDemand ? <span className="player-placeholder"><Icon name="monitor" size={19}/><span>点击观看</span></span> : <>
+        <StreamVideo stream={view.stream} active={view.active} testId={view.remote ? 'remote-thumbnail' : 'local-thumbnail'}/>
+        {!view.active && <span className="player-placeholder"><Icon name="monitor" size={19}/></span>}
+        {(selected || hd) && <span className="thumb-badge">{selected ? (hd ? '主画面 · 高清' : '主画面') : '高清'}</span>}
+      </>}
     </span>
-    <span className="thumb-title">{view.active && <i/>}<span title={view.label}>{view.label}</span></span>
+    <span className="thumb-title">{view.active && !onDemand && <i/>}<span title={view.label}>{view.label}</span></span>
     <span className="thumb-source"><Icon name="monitor"/>{view.detail}</span>
   </button>;
 }

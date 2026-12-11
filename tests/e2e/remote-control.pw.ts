@@ -37,7 +37,7 @@ test('a managed native share grants control on its own data channel and Escape s
           if (signal.kind === 'candidate') {
             if (local.nativePeer.remoteDescription) await local.nativePeer.addIceCandidate(signal.candidate);
             else local.nativeCandidates.push(signal.candidate);
-          } else {
+          } else if (signal.kind === 'description') {
             await local.nativePeer.setRemoteDescription(signal.description);
             for (const candidate of local.nativeCandidates.splice(0)) await local.nativePeer.addIceCandidate(candidate);
           }

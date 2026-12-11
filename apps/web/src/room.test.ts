@@ -31,14 +31,15 @@ class PeerConnection {
   onconnectionstatechange?: () => void;
   ontrack?: (event: { track: unknown }) => void;
   ondatachannel?: (event: { channel: unknown }) => void;
-  constructor() { connections.push(this); }
+  closed = false;
+  constructor(readonly configuration: RTCConfiguration = {}) { connections.push(this); }
   addTransceiver() {}
   getTransceivers() { return []; }
   getSenders() { return []; }
   async setRemoteDescription(description: RTCSessionDescriptionInit) { this.remoteDescription = description; }
   async setLocalDescription() { this.localDescription = { type: 'answer', sdp: 'answer' }; }
   markConnected() { this.connectionState = 'connected'; this.onconnectionstatechange?.(); }
-  close() {}
+  close() { this.closed = true; this.connectionState = 'closed'; }
 }
 
 class Channel extends EventTarget {
@@ -69,12 +70,12 @@ const connections: PeerConnection[] = [];
 let room: Room;
 let snapshot: typeof emptyRoom;
 
-function connect(members: Member[], nativeAvailable?: true) {
+function connect(members: Member[], nativeAvailable?: true, iceServers: { urls: string | string[]; username?: string; credential?: string }[] = []) {
   room = new Room(session, (value) => { snapshot = value; }, () => {});
   room.connect();
   const socket = sockets[0];
   socket.onopen?.();
-  socket.emit({ type: 'welcome', members, version: 1, iceServers: [], chat: [], nativeAvailable });
+  socket.emit({ type: 'welcome', members, version: 1, iceServers, chat: [], nativeAvailable });
   return socket;
 }
 
@@ -107,6 +108,53 @@ afterEach(() => {
 });
 
 describe('room native browser routing', () => {
+  it('disables relay-only test when the room has no TURN server', () => {
+    connect([self, browser]);
+    const connection = connections[0];
+    expect(room.setRelayTest(browser.id, true)).toBe(false);
+    expect(connection.configuration.iceTransportPolicy).toBe('all');
+    expect(connections).toHaveLength(1);
+    expect(connection.closed).toBe(false);
+  });
+
+  it('replaces both ICE generations without changing another member’s connection', async () => {
+    const other = { ...browser, id: 'c', connectionId: 'other-browser', shareId: 'other-share' };
+    const socket = connect([self, browser, other], undefined, [{ urls: 'turn:relay.example:3478', username: 'temporary', credential: 'temporary' }]);
+    const [direct, unrelated] = connections;
+    direct.markConnected();
+    room.setQuality(browser.id, 'ultra');
+    expect(room.setRelayTest(browser.id, true)).toBe(true);
+    const relay = connections[2];
+    expect(direct.closed).toBe(true);
+    expect(unrelated.closed).toBe(false);
+    expect(relay.configuration.iceTransportPolicy).toBe('relay');
+    expect(snapshot.diagnostics.find(({ member }) => member.id === browser.id)).toMatchObject({
+      iceMode: 'relay', stats: null, receiving: { wanted: 'ultra', applied: 'off' },
+    });
+    expect(socket.sent.at(-1)).toMatchObject({ type: 'signal', to: browser.id, signal: { kind: 'reset', generation: 1 } });
+
+    offer(socket, browser, 'browser');
+    await Promise.resolve();
+    expect(relay.remoteDescription).toBeUndefined();
+    const from = { from: browser.id, fromConnectionId: browser.connectionId! };
+    socket.emit({ type: 'signal', ...from, signal: { kind: 'reset', generation: 2 } });
+    const simultaneous = connections[3];
+    expect(relay.closed).toBe(true);
+    expect(simultaneous.configuration.iceTransportPolicy).toBe('relay');
+    socket.emit({ type: 'signal', ...from, signal: { kind: 'reset', generation: 1 } });
+    expect(connections).toHaveLength(4);
+    socket.emit({ type: 'signal', ...from, signal: { kind: 'description', generation: 2, description: { type: 'offer', sdp: 'new offer' } } });
+    await vi.waitFor(() => expect(socket.sent.at(-1)).toMatchObject({ signal: { kind: 'description', generation: 2, description: { type: 'answer' } } }));
+    simultaneous.markConnected();
+    expect(socket.sent.at(-1)).toMatchObject({ type: 'subscribe', to: browser.id, quality: 'ultra' });
+
+    expect(room.setRelayTest(browser.id, false)).toBe(true);
+    expect(simultaneous.closed).toBe(true);
+    expect(connections[4].configuration.iceTransportPolicy).toBe('all');
+    expect(snapshot.diagnostics.find(({ member }) => member.id === browser.id)?.iceMode).toBe('all');
+    expect(socket.sent.at(-1)).toMatchObject({ type: 'signal', to: browser.id, signal: { kind: 'reset', generation: 3 } });
+  });
+
   it('keeps browser and native signaling separate for one member, including subscriptions', async () => {
     const socket = connect([{ ...self, sharing: true, shareId: 'my-browser-share', shareTier: 'standard' }, host]);
     offer(socket, host, 'host-browser');

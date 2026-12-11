@@ -21,9 +21,19 @@ function routeLabel(stats: ConnectionSample | null) {
   return '路径类型未知';
 }
 
-function fields({ stats, connection }: PeerDiagnostic): [string, string][] {
+function iceModeLabel({ iceMode }: PeerDiagnostic) {
+  return iceMode === 'relay' ? '仅 TURN 中继' : '直连优先';
+}
+
+function fields(row: PeerDiagnostic): [string, string][] {
+  const { stats, connection, iceMode } = row;
+  let path = routeLabel(stats);
+  if (!stats?.routes.length && iceMode === 'relay') {
+    if (connection.negotiationFailed || connection.iceState === 'failed' || connection.state === 'failed') path = '未建立 TURN 中继';
+    else if (connection.state === 'new' || connection.state === 'connecting') path = '正在建立 TURN 中继';
+  }
   return [
-    ['媒体路径', routeLabel(stats)],
+    ['媒体路径', path],
     ['延迟（RTT）', stats?.rttMs != null ? `${stats.rttMs} ms` : '暂无数据'],
     ['上行速率', bitrate(stats?.uploadBps)],
     ['下行速率', bitrate(stats?.downloadBps)],
@@ -70,13 +80,13 @@ function subscriptionFields({ receiving, sending, senderTrack, receiverTrack }: 
   ];
 }
 
-function nextCheck(row: PeerDiagnostic, { relayConfigured, relayOnly }: RoomSnapshot) {
+function nextCheck(row: PeerDiagnostic, { relayConfigured }: RoomSnapshot) {
   const { connection, trace } = row;
   const failed = connection.state === 'failed' || connection.state === 'disconnected' || connection.iceState === 'failed';
   const checks = trace?.current.checks;
   if (connection.state === 'unavailable') return '本端没有媒体连接对象。查看是否有可用的 WebRTC 浏览器和房间连接。';
   if (connection.negotiationFailed) return '媒体信令处理报错。查看时间线里失败的步骤和错误名。';
-  if (failed && relayOnly && !relayConfigured) return '当前只允许中继，但房间没有提供 TURN，无法建立媒体路径。';
+  if (failed && row.iceMode === 'relay' && !relayConfigured) return '当前只允许中继，但房间没有提供 TURN，无法建立媒体路径。';
   if (failed && (!checks?.selected || connection.iceState === 'failed' || connection.iceState === 'disconnected')) return describeIceChecks(checks);
   if (failed && trace?.current.dtls.includes('failed')) return '浏览器报告 DTLS 握手失败。请对照两端的 ICE 候选对和 DTLS 状态。';
   if (failed && !relayConfigured) return '房间未提供 TURN。若直连无法建立，可对照同一设备换网络后的结果，或在配置 TURN 后复测。';
@@ -137,11 +147,12 @@ function modeLabel(state: RoomSnapshot) {
   return state.relayConfigured ? '已配置 TURN 回退' : '房间未提供 TURN';
 }
 
-export function ConnectionDiagnostics({ state, focusMember, onClose }: {
-  state: RoomSnapshot; focusMember?: string; onClose: () => void;
+export function ConnectionDiagnostics({ state, focusMember, onClose, onSetRelayTest }: {
+  state: RoomSnapshot; focusMember?: string; onClose: () => void; onSetRelayTest: (memberId: string, relayOnly: boolean) => boolean;
 }) {
   const [feedback, setFeedback] = useState('');
   const [manualCopy, setManualCopy] = useState('');
+  const [routeError, setRouteError] = useState('');
   const rows = state.diagnostics;
   const preferred = rows.find(({ member }) => member.id === focusMember);
   const ordered = preferred ? [preferred, ...rows.filter((row) => row !== preferred)] : rows;
@@ -158,6 +169,7 @@ export function ConnectionDiagnostics({ state, focusMember, onClose }: {
         return [
           `\n对端 ${index + 1} · ${statuses(row)}`,
           `连接状态 ${row.connection.state}，协商状态 ${row.connection.signalingState ?? '暂无数据'}`,
+          `连接策略 ${iceModeLabel(row)}`,
           ...[...fields(row), ...subscriptionFields(row)].map(([label, value]) => `${label} ${value}`),
           ...(hint ? [`排查提示：${hint}`] : []),
           ...(row.trace ? [
@@ -190,6 +202,15 @@ export function ConnectionDiagnostics({ state, focusMember, onClose }: {
       return <section key={row.member.id} className={`diagnostic-peer${row === preferred ? ' diagnostic-peer-focus' : ''}`} aria-label={`${row.member.name} 的媒体连接`}>
         <h3>{row.member.name}</h3>
         <p>{statuses(row)}</p>
+        {row.canTestRoute && <div className="diagnostic-route-test" role="group" aria-label={`${row.member.name} 媒体路径测试`}>
+          <span role="status">连接策略 · {iceModeLabel(row)}</span>
+          <button type="button" className="button" disabled={!state.relayConfigured && row.iceMode !== 'relay'}
+            title={!state.relayConfigured && row.iceMode !== 'relay' ? '房间没有配置 TURN 地址' : '会重新建立与该成员的媒体连接'}
+            onClick={() => setRouteError(onSetRelayTest(row.member.id, row.iceMode !== 'relay') ? '' : row.member.id)}>
+            {row.iceMode === 'relay' ? '恢复直连优先' : '测试 TURN 中继'}
+          </button>
+          {routeError === row.member.id && <span role="alert">无法切换连接策略，请检查房间连接后重试。</span>}
+        </div>}
         {hint && <p className="panel-help">{hint}</p>}
         <dl className="diagnostic-metrics">
           {fields(row).map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}

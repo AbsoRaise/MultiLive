@@ -38,16 +38,18 @@ function parseInvite(address: string, publicOrigin?: string) {
   return { roomId: parts[1], inviteToken: parts[2], search: url.search };
 }
 
-export async function enterRoom(name: string, address?: string, publicOrigin?: string): Promise<Session> {
+export async function enterRoom(name: string, address?: string, publicOrigin?: string, ice?: { stunUrls: string[]; turnUrls: string[]; turnSecret?: string }): Promise<Session> {
   const invite = address === undefined ? null : parseInvite(address, publicOrigin);
   const response = await fetch(invite ? `/api/rooms/${invite.roomId}/join` : '/api/rooms', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(invite ? { name, inviteToken: invite.inviteToken } : { name }),
+    body: JSON.stringify(invite ? { name, inviteToken: invite.inviteToken } : { name, ...ice }),
   });
-  const session = await response.json().catch(() => null) as Session | null;
+  const payload = await response.json().catch(() => null) as (Session & { message?: string }) | null;
+  const session = payload as Session | null;
   if (!response.ok || !session) {
     if (response.status === 409) throw new Error('房间已满（最多 8 人）。');
     if (invite && [403, 404].includes(response.status)) throw new Error('邀请无效或房间已结束，请向房主索取新链接。');
+    if (response.status === 400 && payload?.message) throw new Error(payload.message);
     throw new Error('房间服务暂不可用，请稍后重试。');
   }
   if (invite) history.replaceState(null, '', `${location.pathname}${invite.search}`);

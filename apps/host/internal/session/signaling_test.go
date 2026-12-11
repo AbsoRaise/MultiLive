@@ -49,8 +49,8 @@ func TestJoinSendsInviteAndRefusesRedirect(t *testing.T) {
 }
 
 func TestSubscriptionRepliesWithActualFixedQuality(t *testing.T) {
-	for _, q := range []string{"preview-low", "preview", "hd-low", "hd"} {
-		if quality, reason := subscriptionProfile(q); quality != "hd-low" || reason != "unsupported" {
+	for _, q := range []string{"preview-low", "preview", "hd-low", "hd", "ultra"} {
+		if quality, reason := subscriptionProfile(q); quality != "ultra" || reason != "" {
 			t.Errorf("bad response to %s: %s %s", q, quality, reason)
 		}
 	}
