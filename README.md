@@ -121,7 +121,7 @@ SSH 隧道提供公开网页和 WSS 信令；视频、音频和已授权的键�
 }
 ```
 
-多个地址用逗号分隔。若 TURN 服务提供有效证书和 TLS 监听，可把它提供的 `turns:` 地址一并配置。服务端只在成员通过房间鉴权后下发有效期约一小时的凭证。创建房间时，TURN 地址和与 coturn 匹配的长期共享密钥在大厅的「高级设置」中填写；密钥通过 HTTPS 提交，只保存在当前服务端房间的内存中，不放进邀请链接或发给访客。
+多个地址用逗号分隔。若 TURN 服务提供有效证书和 TLS 监听，可把它提供的 `turns:` 地址一并配置。服务端只在成员通过房间鉴权后下发有效期约一小时的凭证。通过启动器打开的本机大厅，会从当前用户目录恢复此前点击「保存到本机」的 STUN/TURN 配置；Windows 保存到 `%LOCALAPPDATA%\\MultiLive\\media-settings.json`，Linux/macOS 保存到 `$XDG_CONFIG_HOME/MultiLive/media-settings.json` 或 `~/.config/MultiLive/media-settings.json`。TURN 长期密钥以当前用户文件权限保存，不写入浏览器存储。清空地址并保存即可删除文件。公网临时入口和访客不会读取这份设置。通过公网 HTTPS 页面填写时，配置只存在当前房间服务端内存，不写入本机文件，也不会放进邀请链接或发给访客。
 
 默认远控和仅观看模式都会尝试 WebRTC 直连，直连失败时可使用中继。若要强制中继做浏览器专项验证，使用仅观看模式，在创建房间前给公网首页加 `?ice=relay`；生成的邀请也会携带该参数。请让另一台设备使用不同网络入房，确认有画面，并在 `chrome://webrtc-internals` 或 `edge://webrtc-internals` 中核对选中的候选对包含 `relay`。验证后用普通链接创建房间，恢复直连优先。
 
@@ -201,7 +201,7 @@ npm run test:browser
 
 1. 构建前端后运行 `npm start`。让 [HTTPS 反向代理示例](deploy/Caddyfile.example) 指向应用，生产环境把 `PUBLIC_ORIGINS` 设置为实际 HTTPS 源（含协议，无路径）；反代必须支持 WebSocket。应用默认监听 `127.0.0.1:3001`。
 2. 在创建房间的「高级设置」中可以指定最多 4 个 STUN 和 4 个 TURN 地址。配置 TURN 地址时，同时填写与 coturn 的 `static-auth-secret` 匹配的 TURN 共享密钥；密钥经 HTTPS 提交给房间服务端，只保存在该房间内存中，浏览器和访客只收到成员专属的限时凭据。若房间未填写任何媒体地址，服务端使用 `STUN_URLS`、`TURN_URLS` 默认值；若配置了 TURN 地址但没有匹配密钥，房间无法创建。
-3. 可参考 [coturn Compose 示例](deploy/turn.compose.yml)。部署前为 coturn 单独配置 `TURN_REALM`、`TURN_PUBLIC_IP`、`TURN_SECRET`，检查公网映射。放行 UDP/TCP 3478 和 UDP 49160–49200；示例仅配置非 TLS 的 TURN，不包含 `turns:`，生产启用 TLS 回退时需另外配置证书和端口。不要把密钥或实际环境文件提交到代码库。
+3. 可参考 [coturn Compose 示例](deploy/turn.compose.yml)。Debian / Ubuntu 服务器可以使用 [一键安装脚本](deploy/install-coturn.sh)：`sudo bash deploy/install-coturn.sh`。脚本安装并启用 coturn、自动发现公网 IPv4（也可通过 `TURN_PUBLIC_IP` 指定）、生成随机共享密钥并限制配置权限；已有 `/etc/turnserver.conf` 会先备份。安装后按终端提示读取共享密钥。脚本不改防火墙；需在主机防火墙和云安全组放行 UDP/TCP 3478、UDP 49160–49200。若云主机存在公网映射地址，请指定映射后的公网 IPv4。默认只配置非 TLS TURN，不要填写 `turns:`。不要把密钥或服务器配置文件提交到代码库。
 4. 两台设备分别使用不同的网络测试同一 HTTPS 邀请链接。普通页面允许直连或回退；在房主页面加 `?ice=relay` 后创建房间（生成的邀请也携带该参数），可强制两端只使用 TURN。通过 Chromium 的 `chrome://webrtc-internals`，或 Edge 的 `edge://webrtc-internals`，查看已选候选对和 `candidateType`，确认实际使用 `relay` 后再计为通过。页面能打开不代表 TURN 已通。
 
 P2P 直连时对端可能看到彼此的网络地址；不要求注册不等于网络匿名。共享范围以浏览器选择为准。

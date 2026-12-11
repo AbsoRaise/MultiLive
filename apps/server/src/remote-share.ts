@@ -7,6 +7,7 @@ import type { Session } from '@multi-live/protocol';
 import { readConfig } from './config.ts';
 import { buildServer } from './server.ts';
 import { isAbsolute } from 'node:path';
+import { localMediaSettings } from './local-media-settings.ts';
 import { localOperator, MissingLinkedTokenError } from './local-operator.ts';
 export { publicRemoteOrigin, readRemoteOptions } from './share-options.ts';
 
@@ -100,7 +101,7 @@ export async function runRemoteShare({ publicOrigin, staticRoot, signal, ready }
   const config = readConfig({ ...process.env, REMOTE_CONTROL: '1', PUBLIC_ORIGINS: publicOrigin }, false);
   let origin = publicOrigin;
   const operator = localOperator((room) => runManagedHost(executable, room), () => origin, true);
-  const { app } = await buildServer({ ...config, allowsOrigin: (value) => value === origin }, staticRoot, undefined, operator.config);
+  const { app } = await buildServer({ ...config, allowsOrigin: (value) => value === origin }, staticRoot, undefined, operator.config, localMediaSettings());
   try {
     const address = await app.listen({ host: '127.0.0.1', port: config.port });
     await operator.listen(app.server);

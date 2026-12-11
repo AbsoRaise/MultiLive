@@ -8,6 +8,7 @@ import { CHAT_HISTORY_LIMIT, clientMessage, createBody, joinBody } from '@multi-
 import type { ChatMessage, IceServer, Member, NativeStatus, Quality, QualityReason, RemoteControl, ServerMessage, Session, ShareTier } from '@multi-live/protocol';
 import type { ServerConfig } from '#config';
 import { MissingLinkedTokenError, type LocalOperator } from './local-operator.ts';
+import { parseMediaSettings, type MediaSettings } from './local-media-settings.ts';
 
 const MAX_ROOMS = 256;
 const MAX_MEMBERS = 8;
@@ -165,7 +166,8 @@ function matchesToken(provided: string, expected: string): boolean {
   return token.length === secret.length && timingSafeEqual(token, secret);
 }
 
-export async function buildServer(config: ServerConfig, staticRoot?: string, healthProof?: string, operator?: LocalOperator) {
+export async function buildServer(config: ServerConfig, staticRoot?: string, healthProof?: string, operator?: LocalOperator,
+  mediaSettings?: { load(): Promise<MediaSettings>; save(settings: MediaSettings): Promise<void>; parse?(value: unknown): MediaSettings | undefined }) {
   const app = Fastify({ bodyLimit: 4096, requestTimeout: 15_000, logger: false });
   app.server.maxConnections = 512;
   app.server.headersTimeout = 10_000;
@@ -382,6 +384,36 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     if (!access) return reply.code(403).send({ message: '本机页面入口已失效。' });
     return reply.header('Cache-Control', 'no-store').send(access);
   });
+
+  if (operator && mediaSettings) {
+    const options = {
+      async onRequest(request: FastifyRequest, reply: FastifyReply) {
+        reply.header('Cache-Control', 'no-store');
+        if (!privateOrigin(request)) return reply.code(404).send({ message: 'Not found.' });
+        if (!operator.verify(request.headers.authorization?.match(/^Bearer ([A-Za-z0-9_-]{43})$/)?.[1])) {
+          return reply.code(403).send({ message: '本机访问授权无效。' });
+        }
+      },
+    };
+    // Same-origin browser GET requests omit Origin, so use POST for the authorized read.
+    app.post('/api/local-media-settings', options, async (_request, reply) => {
+      try {
+        return await mediaSettings.load();
+      } catch {
+        return reply.code(500).send({ message: '无法读取本机媒体配置。' });
+      }
+    });
+    app.put<{ Body: { settings?: unknown } }>('/api/local-media-settings', options, async (request, reply) => {
+      const settings = parseMediaSettings(request.body?.settings);
+      if (!settings) return reply.code(400).send({ message: '请输入有效的 STUN/TURN 地址；填写 TURN 地址时必须提供共享密钥。' });
+      try {
+        await mediaSettings.save(settings);
+        return reply.code(204).send();
+      } catch {
+        return reply.code(500).send({ message: '无法保存本机媒体配置。' });
+      }
+    });
+  }
 
   function createRoom(name: string, stunUrls: string[], turnUrls: string[], turnSecret?: string) {
     if (rooms.size >= MAX_ROOMS) return;

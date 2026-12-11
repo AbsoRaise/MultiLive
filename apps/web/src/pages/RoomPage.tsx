@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import type { Session } from '@multi-live/protocol';
 import { Avatar, Brand, Icon, Modal } from '../components/ui';
 import { ConnectionDiagnostics } from '../features/room/ConnectionDiagnostics';
@@ -31,7 +31,7 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
     microphoneOn, microphoneBusy, microphoneVolume, microphoneSupported, changeMicrophoneVolume, toggleMicrophone,
     confirmOverflow, cancelOverflow, startCapture, stopCapture, leave,
   } = useRoom(session, localAccess.access);
-  const [inviteOpen, setInviteOpen] = useState<'link' | 'qr' | null>(null);
+  const [inviteOpen, setInviteOpen] = useState(false);
   const [sourceOpen, setSourceOpen] = useState(false);
   const [inviteCopied, setInviteCopied] = useState(false);
   const [playbackVolume, setPlaybackVolume] = useState(100);
@@ -40,17 +40,6 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
   const [danmaku, setDanmaku] = useState(readDanmakuPreferences);
   const [danmakuOpen, setDanmakuOpen] = useState(false);
   const sidebar = useRef<HTMLElement>(null);
-  const dock = useRef<HTMLElement>(null);
-  useLayoutEffect(() => {
-    const element = dock.current;
-    const page = element?.parentElement;
-    if (!element || !page) return;
-    const fitChatAboveDock = () => page.style.setProperty('--room-dock-height', `${element.offsetHeight}px`);
-    fitChatAboveDock();
-    const observer = new ResizeObserver(fitChatAboveDock);
-    observer.observe(element, { box: 'border-box' });
-    return () => observer.disconnect();
-  }, []);
   const self = members.find((member) => member.id === session.memberId) ?? { id: session.memberId, name: '你', shareId: null };
   const overflowCount = members.filter((member) => member.shareTier === 'overflow').length;
   const link = inviteLink(session, localAccess.access?.publicOrigin);
@@ -60,6 +49,7 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
   const { request, controller, adminFallbackId, administrator } = nativeStatus;
   const nativeSharing = nativeAvailable ? nativeStatus.phase === 'sharing' : Boolean('nativeHost' in self && self.nativeHost);
   const controlDisabled = 'remoteControl' in self && self.remoteControl?.status === 'disabled';
+  const shareAction = busy ? '正在选择…' : local || nativeBusy ? '切换来源' : '共享屏幕';
 
   function stopNative() {
     setNotice(connection?.stopNative() ? '' : '未能发出停止共享指令，请检查房间连接后重试。');
@@ -80,11 +70,11 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
       await navigator.clipboard.writeText(link);
       setInviteCopied(true);
     } catch {
-      setInviteOpen('link');
+      setInviteOpen(true);
     }
   }
 
-  return <div className="app-page">
+  return <div className="app-page room-page">
     <header className="app-header">
       <Brand/>
       <button type="button" className={`connection${state.online && !state.pressure ? '' : ' limited'}`}
@@ -95,11 +85,7 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
 
     <main className="room-shell">
       <div className="room-heading">
-        <div>
-          {link ? <button type="button" className="room-id" aria-label={`房间号 ${code}，打开邀请`} aria-haspopup="dialog" onClick={() => setInviteOpen('link')}><Icon name="window" size={15}/>房间号<i/>{code}</button>
-            : <span className="room-id"><Icon name="window" size={15}/>房间号<i/>{code}</span>}
-          <h1>共享房间</h1>
-        </div>
+        <h1>共享房间</h1>
         <button type="button" className="presence-button" aria-controls="room-sidebar" onClick={() => {
           setTab('members');
           sidebar.current?.focus({ preventScroll: true });
@@ -146,43 +132,45 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
       </div>
     </main>
 
-    <footer className="control-dock" ref={dock}>
-      <div className="dock-row" role="group" aria-label="房间操作">
-        <span className="dock-room">房间号 <strong>{code}</strong></span>
-        <div className="dock-group">
-          <button type="button" className="button primary" aria-haspopup={nativeAvailable ? 'dialog' : undefined}
-            onClick={() => nativeAvailable ? setSourceOpen(true) : void startCapture()}
-            disabled={busy || microphoneBusy || !state.online || nativeStopping || (!captureSupported && !nativeAvailable)}>
-            <Icon name={local || nativeBusy ? 'swap' : 'share'} size={17}/>{busy ? '正在选择…' : local || nativeBusy ? '切换来源' : '共享屏幕'}
-          </button>
-          {local && <button type="button" className="button danger" disabled={busy} onClick={() => void stopCapture()}><Icon name="stop" size={16}/>停止共享</button>}
+    <footer className="control-dock" aria-label="房间工具栏">
+      <div className="dock-row">
+        <div className="dock-scroll">
+          <div className="dock-group">
+            <button type="button" className="button primary" aria-haspopup={nativeAvailable ? 'dialog' : undefined}
+              onClick={() => nativeAvailable ? setSourceOpen(true) : void startCapture()}
+              disabled={busy || microphoneBusy || !state.online || nativeStopping || (!captureSupported && !nativeAvailable)}>
+              <Icon name={local || nativeBusy ? 'swap' : 'share'} size={17}/>{shareAction}
+            </button>
+            {local && <button type="button" className="button danger dock-compact" aria-label="停止共享" title="停止共享" disabled={busy} onClick={() => void stopCapture()}>
+              <Icon name="stop" size={16}/><span className="dock-label">停止共享</span>
+            </button>}
+            <button type="button" className="button" aria-haspopup="dialog" onClick={() => setInviteOpen(true)}>
+              <Icon name={link ? 'userPlus' : 'window'} size={17}/>{link ? '邀请好友' : '房间信息'}
+            </button>
+            {link && <button type="button" className="button dock-compact" aria-label="复制邀请链接" title="复制邀请链接" onClick={() => void copyInvite()}>
+              <Icon name={inviteCopied ? 'check' : 'link'} size={16}/><span className="dock-label" role="status">{inviteCopied ? '链接已复制' : '复制邀请链接'}</span>
+            </button>}
+          </div>
+          <div className="dock-group dock-audio">
+            <button type="button" className={`button dock-compact${microphoneOn ? ' dock-accent' : ''}`} aria-pressed={microphoneOn}
+              aria-label="麦克风" title={!local ? '开始共享后可开启麦克风' : microphoneOn ? '关闭麦克风' : '开启麦克风'}
+              disabled={!local || busy || microphoneBusy || !microphoneSupported || (!state.online && !microphoneOn)} onClick={() => void toggleMicrophone()}>
+              <Icon name="mic" size={16}/><span className="dock-label">{microphoneBusy ? '正在切换…' : microphoneOn ? '麦克风开' : '麦克风关'}</span>
+            </button>
+            <VolumeControl label="麦克风音量" volume={microphoneVolume} onChange={changeMicrophoneVolume} disabled={!microphoneOn}/>
+            <VolumeControl label="播放音量" volume={playbackVolume} onChange={setPlaybackVolume}/>
+            <button type="button" className="button dock-compact" aria-label="弹幕设置" title="弹幕设置" aria-haspopup="dialog" onClick={() => setDanmakuOpen(true)}>
+              <Icon name="sliders" size={17}/><span className="dock-label">弹幕设置</span>
+            </button>
+          </div>
         </div>
-        <div className="dock-group dock-end">
-          <button type="button" className="button" aria-haspopup="dialog" onClick={() => setDanmakuOpen(true)}><Icon name="sliders" size={17}/>弹幕设置</button>
-          <button type="button" className="button dock-accent" aria-haspopup="dialog" onClick={() => setDiagnostics({})}><Icon name="route" size={17}/>连接详情</button>
-          <button type="button" className="button leave-button" onClick={() => { leave(); onLeave(); }}><Icon name="leave" size={17}/><span>离开房间</span></button>
-        </div>
-      </div>
-      <div className="dock-row" role="group" aria-label="邀请与声音">
-        {link && <div className="dock-group dock-links">
-          <button type="button" className="button" aria-label="复制邀请" onClick={() => void copyInvite()}>
-            <Icon name={inviteCopied ? 'check' : 'link'} size={16}/><span role="status">{inviteCopied ? '链接已复制' : '复制邀请'}</span>
-          </button>
-          <button type="button" className="button" aria-haspopup="dialog" onClick={() => setInviteOpen('qr')}><Icon name="qr" size={16}/>二维码</button>
-        </div>}
-        <div className="dock-group dock-audio">
-          <button type="button" className={`button${microphoneOn ? ' dock-accent' : ''}`} aria-pressed={microphoneOn}
-            aria-label="麦克风" title={!local ? '开始共享后可开启麦克风' : microphoneOn ? '关闭麦克风' : '开启麦克风'}
-            disabled={!local || busy || microphoneBusy || !microphoneSupported || (!state.online && !microphoneOn)} onClick={() => void toggleMicrophone()}>
-            <Icon name="mic" size={16}/>{microphoneBusy ? '正在切换…' : microphoneOn ? '麦克风开' : '麦克风关'}
-          </button>
-          <VolumeControl label="麦克风音量" volume={microphoneVolume} onChange={changeMicrophoneVolume} disabled={!microphoneOn}/>
-          <VolumeControl label="播放音量" volume={playbackVolume} onChange={setPlaybackVolume}/>
-        </div>
+        <button type="button" className="button leave-button dock-compact" aria-label="离开房间" title="离开房间" onClick={() => { leave(); onLeave(); }}>
+          <Icon name="leave" size={17}/><span className="dock-label">离开房间</span>
+        </button>
       </div>
     </footer>
 
-    {inviteOpen && link && <InviteDialog link={link} initialQr={inviteOpen === 'qr'} onClose={() => setInviteOpen(null)}/>}
+    {inviteOpen && <InviteDialog link={link} code={code} online={state.online} onClose={() => setInviteOpen(false)}/>}
     {diagnostics && <ConnectionDiagnostics state={state} focusMember={diagnostics.memberId} onClose={() => setDiagnostics(null)}
       onSetRelayTest={(memberId, relayOnly) => connection?.setRelayTest(memberId, relayOnly) ?? false}/>}
     {danmakuOpen && <DanmakuSettings preferences={danmaku} onChange={updateDanmaku} onClose={() => setDanmakuOpen(false)}/>}

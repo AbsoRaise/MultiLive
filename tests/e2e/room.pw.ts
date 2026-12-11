@@ -103,7 +103,7 @@ test('switches an active direct connection to TURN and back', async ({ browser, 
     await host.goto(baseURL!);
     await host.getByLabel('昵称').fill('路径测试房主');
     await host.getByRole('button', { name: '创建房间' }).click();
-    await host.getByRole('button', { name: /房间号 .*打开邀请/ }).click();
+    await host.getByRole('button', { name: '邀请好友' }).click();
     const invite = await host.getByRole('textbox', { name: '邀请链接' }).inputValue();
     await host.keyboard.press('Escape');
     await guest.goto(invite);
@@ -140,7 +140,7 @@ test('keeps audio and chat overlays on the focused share and releases the microp
     await host.goto(baseURL!);
     await host.getByLabel('昵称').fill('共享甲');
     await host.getByRole('button', { name: '创建房间' }).click();
-    await host.getByRole('button', { name: /房间号 .*打开邀请/ }).click();
+    await host.getByRole('button', { name: '邀请好友' }).click();
     const invite = await host.getByRole('textbox', { name: '邀请链接' }).inputValue();
     await host.keyboard.press('Escape');
     for (const [index, page] of [guest, watcher].entries()) {
@@ -319,7 +319,7 @@ test('shows Pinggy expiry without interrupting playback or controls', async ({ p
     await page.goto('/');
     await page.getByLabel('昵称').fill('到期测试房主');
     await page.getByRole('button', { name: '创建房间' }).click();
-    await page.getByRole('button', { name: /房间号 .*打开邀请/ }).click();
+    await page.getByRole('button', { name: '邀请好友' }).click();
     const invite = await page.getByRole('textbox', { name: '邀请链接' }).inputValue();
     await page.keyboard.press('Escape');
     await guest.goto(invite);
@@ -409,14 +409,23 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     await a.getByLabel('昵称').fill('测试甲');
     await a.getByRole('button', { name: '创建房间' }).click();
     await expect(a.getByText('房间已连接')).toBeVisible();
-    await a.getByRole('button', { name: /房间号 .*打开邀请/ }).click();
+    await a.getByRole('button', { name: '邀请好友' }).click();
     const invitation = a.getByRole('dialog', { name: '邀请成员' });
     const invite = await invitation.getByRole('textbox', { name: '邀请链接' }).inputValue();
     expect(new URL(invite).hash).toMatch(/^#invite=[\w-]+\.[\w-]+$/);
-    await invitation.getByRole('button', { name: '二维码' }).click();
     await expect(invitation.getByRole('img', { name: '房间邀请二维码' })).toBeVisible();
-    await a.keyboard.press('Escape');
+    const roomCode = await invitation.getByRole('textbox', { name: '房间号' }).inputValue();
+    expect(roomCode).toMatch(/^[A-F0-9]{8}$/);
+    await invitation.getByRole('button', { name: '复制房间号' }).click();
+    await expect(invitation.getByRole('status')).toHaveText('房间号已复制。');
+    expect(await a.evaluate(() => (window as unknown as TestWindow).testCopiedSummary)).toBe(roomCode);
+    await invitation.getByRole('button', { name: '复制链接' }).click();
+    await expect(invitation.getByRole('status')).toHaveText('邀请链接已复制。');
+    await invitation.getByRole('button', { name: '完成' }).click();
     await expect(invitation).toHaveCount(0);
+    await a.getByRole('button', { name: '复制邀请链接' }).click();
+    await expect(a.getByText('链接已复制')).toBeVisible();
+    expect(await a.evaluate(() => (window as unknown as TestWindow).testCopiedSummary)).toBe(invite);
     if (relay) await b.goto(invite);
     else {
       await b.goto(baseURL!);
@@ -466,14 +475,34 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     await playing(stage.getByTestId('remote-thumbnail'), 320);
     await stage.getByRole('button', { name: '查看 我的预览' }).click();
     await expect(stage.getByTestId('local-video')).toBeVisible();
+    const mainBox = (await stage.getByTestId('local-video').boundingBox())!;
+    const rail = stage.getByRole('region', { name: '缩略画面' });
+    const [remoteThumbnail, localThumbnail] = await rail.getByRole('button').all();
+    const [remoteBox, localBox] = await Promise.all([remoteThumbnail.boundingBox(), localThumbnail.boundingBox()]);
+    expect(remoteBox!.x).toBeGreaterThanOrEqual(mainBox.x + mainBox.width);
+    expect(localBox!.x).toBe(remoteBox!.x);
+    expect(localBox!.y).toBeGreaterThanOrEqual(remoteBox!.y + remoteBox!.height);
+    const toolbar = b.getByRole('contentinfo', { name: '房间工具栏' });
+    expect(await toolbar.getByRole('button').evaluateAll((buttons) =>
+      new Set(buttons.map((button) => Math.round(button.getBoundingClientRect().top))).size)).toBe(1);
+    await expect(toolbar.getByRole('button', { name: '连接详情' })).toHaveCount(0);
     await stage.getByRole('button', { name: '网格布局' }).click();
     await expect(stage.getByTestId('local-video')).toBeVisible();
     await expect(stage.getByTestId('remote-video')).toBeVisible();
     if (!relay) {
       await b.setViewportSize({ width: 390, height: 844 });
-      expect((await sidebar.boundingBox())!.y).toBeGreaterThan((await stage.boundingBox())!.y);
+      const chatBox = (await sidebar.boundingBox())!;
+      expect(chatBox.y).toBeGreaterThan((await stage.boundingBox())!.y);
+      expect(chatBox.height).toBeGreaterThanOrEqual(340);
       expect(await b.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
+      expect(await b.evaluate(() => document.documentElement.scrollHeight)).toBeGreaterThan(844);
       await expect(b.getByRole('button', { name: '离开房间' })).toBeInViewport();
+      await stage.getByRole('button', { name: '主画面布局' }).click();
+      const narrowMain = (await stage.getByTestId('local-video').boundingBox())!;
+      const narrowRail = (await rail.boundingBox())!;
+      expect(narrowRail.y).toBeGreaterThanOrEqual(narrowMain.y + narrowMain.height);
+      expect(narrowRail.width).toBeGreaterThanOrEqual(narrowMain.width);
+      await stage.getByRole('button', { name: '网格布局' }).click();
       await b.setViewportSize({ width: 1280, height: 720 });
       expect((await sidebar.boundingBox())!.x).toBeGreaterThan((await stage.boundingBox())!.x);
     }

@@ -56,13 +56,15 @@ export function Brand() {
   return <div className="brand"><span className="brand-icon"><Icon name="logo" size={20}/></span><span>MultiLive</span></div>;
 }
 
-export function Modal({ title, children, onClose, icon = 'window' }: { title: string; children: ReactNode; onClose: () => void; icon?: keyof typeof icons }) {
+export function Modal({ title, children, onClose, icon = 'window', className }: {
+  title: string; children: ReactNode; onClose: () => void; icon?: keyof typeof icons | false; className?: string;
+}) {
   const titleId = useId();
   const dialog = useRef<HTMLDialogElement>(null);
   useEffect(() => { dialog.current?.showModal(); }, []);
-  return <dialog ref={dialog} className="modal" aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); onClose(); }}>
-    <button className="icon-button modal-close" aria-label="关闭弹窗" onClick={onClose}><Icon name="close"/></button>
-    <span className="modal-icon"><Icon name={icon} size={23}/></span>
+  return <dialog ref={dialog} className={className ? `modal ${className}` : 'modal'} aria-labelledby={titleId} onCancel={(event) => { event.preventDefault(); onClose(); }}>
+    <button type="button" className="icon-button modal-close" aria-label="关闭弹窗" onClick={onClose}><Icon name="close"/></button>
+    {icon && <span className="modal-icon"><Icon name={icon} size={23}/></span>}
     <h2 id={titleId}>{title}</h2>
     {children}
   </dialog>;

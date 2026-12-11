@@ -108,15 +108,17 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
   }
 
   return <section className={`player${pinned ? ' player-pinned' : ''}`} style={dimensions} aria-label={view.label} data-share-id={view.id} ref={panel}>
-    <div className="player-media">
-      <StreamVideo stream={stream} active={active} testId={remote ? 'remote-video' : 'local-video'}
-        onAspectRatio={setAspectRatio} onPlayback={remote ? reportPlayback : undefined} videoRef={video}/>
-      {room && remote?.controlPhase === 'active' && <RemoteControlOverlay share={remote} room={room} video={video}/>}
-      {chatOverlay && <DanmakuLayer chat={chatOverlay} preferences={danmaku}/>}
-      {active ? <span className="live-badge"><i/>{remote ? '正在共享' : '本地预览'}</span>
-        : loading ? <div className="player-placeholder is-loading" role="status"><LoadingMascot/><span>{view.detail}</span></div>
-          : <div className="player-placeholder"><Icon name="monitor" size={25}/></div>}
-      {hd && <span className="hd-mark">HD</span>}
+    <div className="player-viewport">
+      <div className="player-media">
+        <StreamVideo stream={stream} active={active} testId={remote ? 'remote-video' : 'local-video'}
+          onAspectRatio={setAspectRatio} onPlayback={remote ? reportPlayback : undefined} videoRef={video}/>
+        {room && remote?.controlPhase === 'active' && <RemoteControlOverlay share={remote} room={room} video={video}/>}
+        {chatOverlay && <DanmakuLayer chat={chatOverlay} preferences={danmaku}/>}
+        {active ? <span className="live-badge"><i/>{remote ? '正在共享' : '本地预览'}</span>
+          : loading ? <div className="player-placeholder is-loading" role="status"><LoadingMascot/><span>{view.detail}</span></div>
+            : <div className="player-placeholder"><Icon name="monitor" size={25}/></div>}
+        {hd && <span className="hd-mark">HD</span>}
+      </div>
     </div>
     {rotateHint && <p className="fullscreen-rotate-hint">如需横屏，请关闭系统方向锁定后转动设备。</p>}
     {fullscreenActive && <TunnelExpiryNotice minutes={tunnelMinutes}/>}
@@ -144,13 +146,14 @@ export function SharePlayer({ view, room, onNotice, onDiagnostics, fullscreenAct
 }
 
 export function ShareThumbnail({ view, selected, onSelect }: { view: ShareView; selected: boolean; onSelect: () => void }) {
+  const [aspectRatio, setAspectRatio] = useState<number>();
   const { onDemand } = view;
   const hd = view.remote?.wanted === 'hd' || view.remote?.wanted === 'ultra';
   return <button type="button" className={`thumbnail${selected ? ' thumbnail-current' : ''}`} aria-pressed={onDemand ? undefined : selected}
     aria-label={`${onDemand ? '观看' : '查看'} ${view.label}`} onClick={onSelect}>
-    <span className="thumb-art">
+    <span className="thumb-art" style={aspectRatio ? { '--thumb-ratio': aspectRatio } as CSSProperties : undefined}>
       {onDemand ? <span className="player-placeholder"><Icon name="monitor" size={19}/><span>点击观看</span></span> : <>
-        <StreamVideo stream={view.stream} active={view.active} testId={view.remote ? 'remote-thumbnail' : 'local-thumbnail'}/>
+        <StreamVideo stream={view.stream} active={view.active} testId={view.remote ? 'remote-thumbnail' : 'local-thumbnail'} onAspectRatio={setAspectRatio}/>
         {!view.active && <span className="player-placeholder"><Icon name="monitor" size={19}/></span>}
         {(selected || hd) && <span className="thumb-badge">{selected ? (hd ? '主画面 · 高清' : '主画面') : '高清'}</span>}
       </>}

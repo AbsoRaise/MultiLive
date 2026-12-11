@@ -8,6 +8,7 @@ import { openTunl } from './tunl.ts';
 import type { PublicTunnel } from './ssh-tunnel.ts';
 import { scheduleTunnelReminders } from './tunnel-reminders.ts';
 import type { ManagedHostRoom } from './remote-share.ts';
+import { localMediaSettings } from './local-media-settings.ts';
 import { localOperator } from './local-operator.ts';
 import { probeFailureDetail, verifyPublicHealth, verifyPublicSignal } from './public-probe.ts';
 
@@ -102,7 +103,7 @@ export async function runPublicShare({ signal, ready, staticRoot, provider = 'tu
   const operator = runHost && localOperator(runHost, () => publicOrigin, true);
   const { app, warnTunnelExpiration } = await buildServer({
     ...config, allowsOrigin: (origin) => origin === publicOrigin,
-  }, staticRoot, healthProof, operator?.config);
+  }, staticRoot, healthProof, operator?.config, operator ? localMediaSettings() : undefined);
   let tunnel: PublicTunnel | undefined;
   let stopReminders: (() => void) | undefined;
   try {
