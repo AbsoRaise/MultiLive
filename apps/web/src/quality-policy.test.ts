@@ -25,6 +25,29 @@ describe('pressure smoothing', () => {
     expect(gate.recovering).toBe(false);
   });
 
+  it('requires sustained fresh pressure before degrading existing HD to a thumbnail', () => {
+    const gate = new PressureGate();
+    const share = flow('game', { focused: true });
+    const quality = () => allocateQuality([share], gate.level, 9).get(share.id)?.quality;
+    for (let i = 0; i < 6; i++) gate.sample('bad');
+    expect(quality()).toBe('hd-low');
+    share.current = 'hd-low';
+    for (let i = 0; i < 3; i++) gate.sample('bad');
+    expect(quality()).toBe('hd-low');
+    for (let i = 0; i < 4; i++) gate.sample('good');
+    expect(quality()).toBe('hd');
+
+    gate.sample('bad');
+    gate.sample('bad');
+    for (let i = 0; i < 5; i++) gate.sample('bad');
+    expect(quality()).toBe('hd-low');
+    gate.sample('unknown');
+    for (let i = 0; i < 5; i++) gate.sample('bad');
+    expect(quality()).toBe('hd-low');
+    gate.sample('bad');
+    expect(quality()).toBe('preview-low');
+  });
+
   it('does not treat idle or incomplete observations as measured good', () => {
     expect(summarizeHealth([])).toBe('unknown');
     expect(summarizeHealth([{ health: 'good', bps: 80 }, { health: 'unknown', bps: 10 }])).toBe('unknown');
@@ -36,6 +59,35 @@ describe('quality allocation', () => {
   const standard = [flow('active'), flow('new', { current: 'preview' })];
   const overflow = [flow('early', { tier: 'overflow', order: 5, wanted: 'preview', current: 'preview' }),
     flow('late', { tier: 'overflow', order: 6, wanted: 'preview', current: 'preview' })];
+
+  it('reserves the requested tier for the focused share before allocating other thumbnails', () => {
+    const flows = [
+      flow('older-thumbnail', { order: 1, wanted: 'hd', current: 'preview' }),
+      flow('focused', { order: 8, wanted: 'hd', current: 'hd', focused: true }),
+      flow('thumbnail', { order: 9, wanted: 'preview', current: 'preview' }),
+    ];
+    const decisions = allocateQuality(flows, 0, 4.5);
+    expect(decisions.get('focused')).toEqual({ quality: 'hd', reason: undefined });
+    expect(decisions.get('older-thumbnail')?.quality).toBe('preview-low');
+    expect(decisions.get('thumbnail')?.quality).toBe('preview-low');
+  });
+
+  it('still lowers the focused share when its own requested bitrate exceeds the budget', () => {
+    const decisions = allocateQuality([
+      flow('focused', { wanted: 'ultra', current: 'ultra', focused: true }),
+      flow('thumbnail', { wanted: 'preview', current: 'preview' }),
+    ], 0, 2.7);
+    expect(decisions.get('focused')).toEqual({ quality: 'hd-low', reason: 'budget' });
+  });
+
+  it('keeps current HD ahead of new HD when no share is focused', () => {
+    const decisions = allocateQuality([
+      flow('first', { order: 1, wanted: 'hd', current: 'preview' }),
+      flow('second', { order: 8, wanted: 'hd', current: 'hd' }),
+    ], 0, 4.5);
+    expect(decisions.get('second')?.quality).toBe('hd');
+    expect(decisions.get('first')?.quality).toBe('preview');
+  });
 
   it('limits new HD, then pauses the newest overflow before lowering existing HD', () => {
     const levelOne = allocateQuality([...standard, ...overflow], 1, 12);

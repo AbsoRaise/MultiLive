@@ -147,6 +147,23 @@ describe('rooms and signaling', () => {
     expect(response.json().message).toContain('TURN 共享密钥');
   });
 
+  it.each([
+    [{ stunUrls: ['stun:valid.example:3478', '203.0.113.10:3478'] }, 'STUN 地址第 2 项格式不正确'],
+    [{ stunUrls: ['turn:relay.example:3478'] }, 'STUN 地址第 1 项格式不正确'],
+    [{ stunUrls: ['STUN:valid.example:3478'] }, 'STUN 地址第 1 项格式不正确'],
+    [{ stunUrls: ['stun:valid.example:3478?transport=udp'] }, 'STUN 地址第 1 项格式不正确'],
+    [{ stunUrls: Array(5).fill('stun:valid.example:3478') }, 'STUN 地址最多可填 4 个'],
+    [{ turnUrls: ['stun:valid.example:3478'], turnSecret: 'test-secret' }, 'TURN 地址第 1 项格式不正确'],
+    [{ turnUrls: Array(5).fill('turn:valid.example:3478'), turnSecret: 'test-secret' }, 'TURN 地址最多可填 4 个'],
+    [{ turnSecret: 'x'.repeat(513) }, 'TURN 共享密钥长度须为 1–512 个字符'],
+    [{ name: '   ' }, '昵称须为 1–32 个字符'],
+  ])('returns a field-specific room creation error (%#)', async (fields, message) => {
+    const response = await app.inject({ method: 'POST', url: '/api/rooms', payload: { name: 'Test', ...fields } });
+    expect(response.statusCode).toBe(400);
+    expect(response.json().message).toContain(message);
+    expect(response.body).not.toMatch(/test-secret|203\.0\.113\.10/);
+  });
+
   it('rejects embedded ICE credentials and wrong URL schemes', async () => {
     const embedded = await app.inject({ method: 'POST', url: '/api/rooms', payload: {
       name: 'Bad', turnUrls: ['turn:user:password@relay.example:3478'],
@@ -155,6 +172,8 @@ describe('rooms and signaling', () => {
       name: 'Bad', stunUrls: ['turn:relay.example:3478'],
     } });
     expect(embedded.statusCode).toBe(400);
+    expect(embedded.json().message).toContain('TURN 地址第 1 项格式不正确');
+    expect(embedded.body).not.toContain('user:password');
     expect(wrong.statusCode).toBe(400);
     await app.close();
     await setup({ TURN_SECRET: 'server-test-secret' });
@@ -295,7 +314,7 @@ describe('rooms and signaling', () => {
     const a = await authenticate(alice);
     expect(a.welcome.iceServers).toEqual([]);
     expect(a.welcome.members).toEqual([
-      { id: alice.memberId, name: 'Alice', online: true, ...idleShare, connectionId: a.target.toConnectionId },
+      { id: alice.memberId, name: 'Alice', online: true, roomOwner: true, ...idleShare, connectionId: a.target.toConnectionId },
     ]);
     const bob = (await join(alice)).json<Session>();
     const joined = await a.read('members');
@@ -329,7 +348,7 @@ describe('rooms and signaling', () => {
     expect(separate.version).toBe(c.welcome.version + 1);
     expect(separate.members).toEqual([
       {
-        id: carol.memberId, name: 'Carol', online: true, sharing: true, shareId: expect.any(String),
+        id: carol.memberId, name: 'Carol', online: true, roomOwner: true, sharing: true, shareId: expect.any(String),
         shareTier: 'standard', shareOrder: 1, connectionId: c.target.toConnectionId,
       },
     ]);

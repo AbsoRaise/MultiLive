@@ -3,6 +3,7 @@ import type { Quality, QualityReason, ShareTier } from '@multi-live/protocol';
 export type Health = 'good' | 'bad' | 'unknown';
 export const SAMPLE_MS = 1500;
 const BAD_SAMPLES = 2;
+const PREVIEW_BAD_SAMPLES = 6;
 const GOOD_SAMPLES = 4;
 const PROBE_SAMPLES = 6;
 
@@ -19,7 +20,9 @@ export class PressureGate {
     this.bad = health === 'bad' ? this.bad + 1 : 0;
     this.good = health === 'good' ? this.good + 1 : 0;
     this.unknown = health === 'unknown' ? this.unknown + 1 : 0;
-    if (this.bad >= BAD_SAMPLES) {
+    // Give the reduced HD stream time to settle before falling back to a thumbnail.
+    const badSamples = this.level === 3 ? PREVIEW_BAD_SAMPLES : BAD_SAMPLES;
+    if (this.bad >= badSamples) {
       this.level = Math.min(4, this.level + 1);
       this.probe = false;
       this.recovering = true;
@@ -43,7 +46,7 @@ export const qualityRank: Record<Quality, number> = { off: 0, 'preview-low': 1, 
 const budgetMbps: Record<Quality, number> = { off: 0, 'preview-low': .22, preview: .45, 'hd-low': 2.5, hd: 4, ultra: 6 };
 export const DEFAULT_BUDGET = { inbound: 12, outbound: 9 };
 
-export type Flow = { id: string; tier: ShareTier; order: number; wanted: Quality; current: Quality };
+export type Flow = { id: string; tier: ShareTier; order: number; wanted: Quality; current: Quality; focused?: boolean };
 export type Decision = { quality: Quality; reason?: QualityReason };
 const isHd = (quality: Quality) => qualityRank[quality] >= qualityRank['hd-low'];
 
@@ -52,16 +55,22 @@ export function allocateQuality(flows: Flow[], level: number, maxMbps: number, o
   const overflow = flows.filter((item) => item.tier === 'overflow' && item.wanted !== 'off').sort((a, b) => b.order - a.order);
   const latest = overflow[0];
   const standard = flows.filter((f) => f.tier === 'standard' && f.wanted !== 'off').sort((a, b) => a.order - b.order);
-  const probe = options.probe && flows.every((f) => qualityRank[f.current] <= qualityRank['preview-low']) ? standard[0] ?? overflow.at(-1) : undefined;
   const sorted = [...flows].sort((a, b) => {
     const priority = (f: Flow) => Number(f.tier === 'overflow') * 4 + Number(!isHd(f.current));
-    return priority(a) - priority(b) || a.order - b.order;
+    return Number(Boolean(b.focused)) - Number(Boolean(a.focused)) || priority(a) - priority(b) || a.order - b.order;
   });
+  const probe = options.probe && flows.every((f) => qualityRank[f.current] <= qualityRank['preview-low'])
+    ? sorted.find((f) => f.focused && f.wanted !== 'off') ?? standard[0] ?? overflow.at(-1) : undefined;
   let available = maxMbps;
-  for (const f of sorted) {
-    // Reserve transport for the remaining standard thumbnails before allowing upgrades.
-    const reservation = sorted.filter((item) => item !== f && !choices.has(item.id) && item.tier === 'standard' && item.wanted !== 'off')
-      .reduce((total, item) => total + budgetMbps[level > 0 || item.wanted === 'preview-low' ? 'preview-low' : 'preview'], 0);
+  for (const [index, f] of sorted.entries()) {
+    // Leave room for the remaining standard thumbnails, lowering their reservation together when needed.
+    const remaining = f.focused ? [] : sorted.slice(index + 1).filter((item) =>
+      item.tier === 'standard' && item.wanted !== 'off' && (level < 2 || item.current !== 'off' || item === probe));
+    const previewReservation = remaining.reduce((total, item) =>
+      total + budgetMbps[level > 0 || item.wanted === 'preview-low' ? 'preview-low' : 'preview'], 0);
+    const minimum = budgetMbps['preview-low'];
+    const reservation = available >= previewReservation + minimum - .0001
+      ? previewReservation : Math.min(remaining.length, Math.max(0, Math.floor((available + .0001) / minimum) - 1)) * minimum;
     let quality = f.wanted;
     if (level > 0 && quality !== 'off') {
       if (f === probe) quality = 'preview-low';

@@ -64,6 +64,7 @@ type RoomMember = {
   lastChatAt?: number;
   lastControlAt?: number;
   nativeHost?: true;
+  roomOwner?: true;
 };
 
 type Room = {
@@ -110,6 +111,7 @@ function membersOf(room: Room): Member[] {
     shareTier: member.share?.tier ?? null,
     shareOrder: member.share?.order ?? null,
     connectionId: member.connection?.id ?? null,
+    ...(member.roomOwner && { roomOwner: true as const }),
     ...((member.nativeHost || (member.native && member.share)) && { nativeHost: true as const }),
     ...(member.native?.connection && { nativeConnectionId: member.native.connection.id }),
     ...(member.share?.remoteControl && { remoteControl: member.share.remoteControl }),
@@ -339,13 +341,13 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
     member.expiry = setTimeout(() => removeMember(room, member), duration).unref();
   }
 
-  function addMember(room: Room, name: string, nativeHost?: true): Session {
+  function addMember(room: Room, name: string, flags: Pick<RoomMember, 'nativeHost' | 'roomOwner'> = {}): Session {
     const member: RoomMember = {
       id: randomUUID(),
       name,
       sessionToken: randomBytes(32).toString('base64url'),
       share: null,
-      nativeHost,
+      ...flags,
     };
     room.members.set(member.id, member);
     reserveMember(room, member, JOIN_TIMEOUT_MS);
@@ -429,16 +431,28 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
       turnSecret,
     };
     rooms.set(room.id, room);
-    return { ...addMember(room, name), inviteToken: room.inviteToken };
+    return { ...addMember(room, name, { roomOwner: true }), inviteToken: room.inviteToken };
   }
 
   app.post('/api/rooms', postOptions, async (request, reply) => {
     const parsed = createBody.safeParse(request.body);
     if (!parsed.success) {
-      const turnSecretMissing = parsed.error.issues.some(({ message }) => message === 'TURN_SECRET is required for room TURN URLs.');
-      return reply.code(400).send({ message: turnSecretMissing
+      const issue = parsed.error.issues[0];
+      const [field, index] = issue?.path ?? [];
+      let message = '创建房间的请求格式不正确，请刷新页面后重试。';
+      if (field === 'name') message = '昵称须为 1–32 个字符，不能只填空格。';
+      else if (field === 'turnSecret') message = issue.code === 'custom'
         ? '配置 TURN 地址时，请在高级设置中填写与 coturn 匹配的 TURN 共享密钥。'
-        : 'Invalid room creation request.' });
+        : 'TURN 共享密钥长度须为 1–512 个字符。';
+      else if (field === 'stunUrls' || field === 'turnUrls') {
+        const stun = field === 'stunUrls';
+        const label = stun ? 'STUN' : 'TURN';
+        const format = stun ? '请用小写 stun: 或 stuns: 开头，例如 stun:stun.example.com:3478，不要加 ?transport=。'
+          : '请用小写 turn: 或 turns: 开头，例如 turn:turn.example.com:3478?transport=udp，不要在地址里填账号或密码。';
+        message = typeof index === 'number' ? `${label} 地址第 ${index + 1} 项格式不正确。${format} 多个地址请每行填一个。`
+          : `${label} 地址最多可填 4 个，请每行填一个。`;
+      }
+      return reply.code(400).send({ message });
     }
     const session = createRoom(parsed.data.name, parsed.data.stunUrls, parsed.data.turnUrls, parsed.data.turnSecret);
     if (!session) return reply.code(503).send({ message: 'Too many active rooms.' });
@@ -457,7 +471,7 @@ export async function buildServer(config: ServerConfig, staticRoot?: string, hea
       return reply.code(403).send({ message: 'Native remote control is disabled on this server.' });
     }
     if (room.members.size >= MAX_MEMBERS) return reply.code(409).send({ message: 'Room is full.' });
-    const session = addMember(room, parsed.data.name, parsed.data.nativeHost);
+    const session = addMember(room, parsed.data.name, { nativeHost: parsed.data.nativeHost });
     return reply.code(200).header('Cache-Control', 'no-store').send(session);
   });
 

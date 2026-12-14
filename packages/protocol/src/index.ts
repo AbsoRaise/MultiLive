@@ -6,12 +6,10 @@ const name = z.string().trim().min(1).max(32);
 const iceUrl = z.string().trim().min(1).max(512).regex(/^(stun|stuns|turn|turns):(?:\[[0-9a-f:]+\]|[a-z0-9.-]+)(?::\d{1,5})?(\?transport=(udp|tcp))?$/i).refine((value) => !value.toLowerCase().includes('?transport=') || /^(turn|turns):/i.test(value));
 export const createBody = z.object({
   name,
-  stunUrls: z.array(iceUrl).max(4).default([]),
-  turnUrls: z.array(iceUrl).max(4).default([]),
+  stunUrls: z.array(iceUrl.refine((url) => /^stuns?:/.test(url))).max(4).default([]),
+  turnUrls: z.array(iceUrl.refine((url) => /^turns?:/.test(url))).max(4).default([]),
   turnSecret: z.string().min(1).max(512).optional(),
-}).refine(({ stunUrls, turnUrls }) => stunUrls.every((url) => url.startsWith('stun:') || url.startsWith('stuns:')) &&
-  turnUrls.every((url) => url.startsWith('turn:') || url.startsWith('turns:')))
-  .refine(({ turnUrls, turnSecret }) => turnUrls.length === 0 || Boolean(turnSecret), { message: 'TURN_SECRET is required for room TURN URLs.' });
+}).refine(({ turnUrls, turnSecret }) => turnUrls.length === 0 || Boolean(turnSecret), { path: ['turnSecret'], message: 'TURN_SECRET is required for room TURN URLs.' });
 export const joinBody = z.object({ name, inviteToken: token, nativeHost: z.literal(true).optional() });
 
 const description = z.object({ type: z.enum(['offer', 'answer']), sdp: z.string().min(1).max(96_000) });
@@ -71,7 +69,7 @@ export type QualityReason = z.infer<typeof qualityReason>;
 export type ShareTier = 'standard' | 'overflow';
 export type Signal = z.infer<typeof signal>;
 export type Session = { roomId: string; memberId: string; sessionToken: string; inviteToken?: string };
-export type Member = { id: string; name: string; online: boolean; sharing: boolean; shareId: string | null; shareTier: ShareTier | null; shareOrder: number | null; connectionId: string | null; nativeHost?: true; nativeConnectionId?: string; remoteControl?: RemoteControl };
+export type Member = { id: string; name: string; online: boolean; sharing: boolean; shareId: string | null; shareTier: ShareTier | null; shareOrder: number | null; connectionId: string | null; roomOwner?: true; nativeHost?: true; nativeConnectionId?: string; remoteControl?: RemoteControl };
 export type NativeStatus = { type: 'native_status'; phase: 'idle' | 'starting' | 'sharing'; request?: { requestId: string; name: string }; controller?: string; error?: string; adminFallbackId?: string; administrator?: true };
 export type LocalAccess = { accessToken: string; publicOrigin: string };
 export type IceServer = { urls: string | string[]; username?: string; credential?: string };

@@ -62,6 +62,7 @@ export type RoomSnapshot = {
   online: boolean;
   members: Member[];
   shares: RemoteShare[];
+  focusedShare: string | null;
   diagnostics: PeerDiagnostic[];
   relayConfigured: boolean;
   relayOnly: boolean;
@@ -77,7 +78,7 @@ export type RoomSnapshot = {
 };
 const NATIVE_IDLE: NativeStatus = { type: 'native_status', phase: 'idle' };
 export const emptyRoom: RoomSnapshot = {
-  online: false, members: [], shares: [], diagnostics: [], relayConfigured: false, relayOnly: false,
+  online: false, members: [], shares: [], focusedShare: null, diagnostics: [], relayConfigured: false, relayOnly: false,
   chat: [], chatError: '', pressure: false, error: '', nativeAvailable: false, nativeStatus: NATIVE_IDLE, nativeStopping: false,
 };
 
@@ -93,6 +94,8 @@ export class Room {
   private peers = new Map<string, PeerSlot>();
   private preferences = new Map<string, WatchQuality>();
   private fullscreenShare: string | null = null;
+  private thumbnailMode: { collapsed: boolean; selected: string | null; grid: boolean } = { collapsed: false, selected: null, grid: false };
+  private collapsedFocus: string | null = null;
   private capture: MediaStream | null = null;
   private captureRevision = 0;
   private approvedOverflow = false;
@@ -188,6 +191,7 @@ export class Room {
         this.snapshot.error = '共享或输入连接已变化，已停止控制。';
       }
     }
+    this.snapshot.focusedShare = this.resolveFocusedShare();
     this.snapshot.shares = shares;
     this.snapshot.diagnostics = diagnostics;
     this.notify(this.snapshot);
@@ -310,7 +314,7 @@ export class Room {
     const previousBrowserShare = previous?.nativeHost ? null : previous?.shareId;
     this.snapshot = { ...this.snapshot, members };
     this.finishNativeStop();
-    const liveShares = new Set(members.map((member) => member.shareId));
+    const liveShares = new Set(members.map((member) => member.shareId).filter((id): id is string => Boolean(id)));
     for (const id of this.preferences.keys()) if (!liveShares.has(id)) this.preferences.delete(id);
     if (this.fullscreenShare && !liveShares.has(this.fullscreenShare)) this.fullscreenShare = null;
     const self = this.self();
@@ -347,7 +351,6 @@ export class Room {
         slot.requested = null;
       }
     }
-    this.reconcileQuality();
     if (browserShare && !previousBrowserShare) this.finishAdmission();
     this.refreshIncoming();
     this.refreshOutgoing();
@@ -499,12 +502,18 @@ export class Room {
   }
 
   private refreshIncoming(forceId?: string) {
+    if (this.thumbnailMode.collapsed) this.collapsedFocus = this.resolveFocusedShare(false) ?? this.collapsedFocus;
+    const focusedShare = this.resolveFocusedShare();
+    this.reconcileQuality(focusedShare);
     const flows: Flow[] = [];
     for (const member of this.snapshot.members) {
       const slot = this.incomingSlot(member.id);
       const incoming = slot?.incoming;
-      if (!incoming || !member.shareTier || slot?.peer.state !== 'connected') continue;
-      flows.push({ id: member.id, tier: member.shareTier, order: member.shareOrder ?? 0, wanted: incoming.wanted, current: incoming.applied });
+      if (!incoming || !member.shareTier) continue;
+      const needsPause = incoming.wanted === 'off' && slot.requested && slot.requested.quality !== 'off';
+      if (slot.peer.state !== 'connected' && !needsPause) continue;
+      flows.push({ id: member.id, tier: member.shareTier, order: member.shareOrder ?? 0, wanted: incoming.wanted,
+        current: incoming.applied, focused: incoming.shareId === focusedShare });
     }
     const decisions = allocateQuality(flows, this.inbound.level, DEFAULT_BUDGET.inbound, { probe: this.inbound.probe });
     for (const [id, decision] of decisions) {
@@ -526,16 +535,39 @@ export class Room {
     }
   }
 
-  private reconcileQuality() {
+  private resolveFocusedShare(includeFullscreen = true): string | null {
+    const { collapsed, selected, grid } = this.thumbnailMode;
+    const shares = this.snapshot.members.filter((member) => {
+      if (!member.shareId || !member.shareTier || !member.online) return false;
+      if (member.id === this.session.memberId) return Boolean(this.capture && !member.nativeHost);
+      const slot = this.incomingSlot(member.id);
+      return Boolean(slot?.incoming && wantedQuality(member.shareTier, 0, this.preferences.get(member.shareId)) !== 'off');
+    });
+    if (includeFullscreen && shares.some(({ shareId }) => shareId === this.fullscreenShare)) return this.fullscreenShare;
+    if (grid && !collapsed) return null;
+    const available = collapsed ? shares.filter((member) => {
+      const state = this.incomingSlot(member.id)?.peer.state;
+      return member.id === this.session.memberId || (state !== 'failed' && state !== 'disconnected' && state !== 'closed');
+    }) : shares;
+    const candidates = available.length ? available : shares;
+    const preferred = collapsed ? this.collapsedFocus : selected;
+    return (candidates.find(({ shareId }) => shareId === preferred)
+      ?? candidates.find(({ id, roomOwner }) => roomOwner && id !== this.session.memberId)
+      ?? candidates.find(({ id }) => id !== this.session.memberId)
+      ?? candidates[0])?.shareId ?? null;
+  }
+
+  private reconcileQuality(focusedShare: string | null) {
     const members = this.snapshot.members;
-    const shareCount = members.filter(({ online, shareId, shareTier }) => {
-      const preference = shareId ? this.preferences.get(shareId) : undefined;
-      return online && shareId && (shareTier === 'standard' || preference === 'ultra' || preference === 'hd' || preference === 'preview');
-    }).length;
+    const shareCount = members.filter(({ online, shareId, shareTier }) =>
+      online && shareId && shareTier && wantedQuality(shareTier, 0, this.preferences.get(shareId)) !== 'off').length;
     for (const member of members) {
       const incoming = this.incomingSlot(member.id)?.incoming;
       if (!incoming || !member.shareTier) continue;
-      incoming.wanted = wantedQuality(member.shareTier, shareCount, this.preferences.get(incoming.shareId), this.fullscreenShare === incoming.shareId);
+      const focused = incoming.shareId === focusedShare;
+      incoming.wanted = this.thumbnailMode.collapsed && !focused ? 'off'
+        : wantedQuality(member.shareTier, shareCount, this.preferences.get(incoming.shareId),
+          focused && incoming.shareId === this.fullscreenShare, focused);
     }
   }
 
@@ -544,7 +576,6 @@ export class Room {
     if (!incoming) return;
     const retrying = incoming.wanted === quality && incoming.rejected;
     this.preferences.set(incoming.shareId, quality);
-    this.reconcileQuality();
     this.refreshIncoming(retrying ? id : undefined);
     this.update();
   }
@@ -554,10 +585,18 @@ export class Room {
     this.update();
   }
 
+  setThumbnailMode(collapsed: boolean, selected: string | null, grid = false) {
+    const previous = this.thumbnailMode;
+    if (previous.collapsed === collapsed && previous.selected === selected && previous.grid === grid) return;
+    if (collapsed && (!previous.collapsed || previous.selected !== selected)) this.collapsedFocus = selected;
+    this.thumbnailMode = { collapsed, selected, grid };
+    this.refreshIncoming();
+    this.update();
+  }
+
   setFullscreenShare(shareId: string | null) {
     if (this.fullscreenShare === shareId) return;
     this.fullscreenShare = shareId;
-    this.reconcileQuality();
     this.refreshIncoming();
     this.update();
   }
@@ -583,7 +622,8 @@ export class Room {
     const flows: Flow[] = [];
     for (const [connectionId, slot] of this.peers) {
       const request = slot.outgoing;
-      if (slot.native || !request || request.shareId !== local.shareId || slot.peer.state !== 'connected') continue;
+      if (slot.native || !request || request.shareId !== local.shareId ||
+          (slot.peer.state !== 'connected' && request.quality !== 'off')) continue;
       flows.push({ id: connectionId, tier: local.shareTier, order: request.requestId, wanted: request.quality, current: slot.sent });
     }
     const decisions = allocateQuality(flows, this.outbound.level, DEFAULT_BUDGET.outbound,
@@ -637,7 +677,7 @@ export class Room {
           peer.trace.sample(readMediaEvidence(stats));
           if (peer.state !== 'connected') return;
           slot.stats = slot.diagnostics.sample(stats);
-          return slot.health.sample(stats);
+          return slot.health.sample(stats, performance.now(), peer.sendFrameRateLimit);
         } catch { /* A MID or connection can disappear during collection. */ }
       }));
       if (this.stopped || !this.snapshot.online) return;
@@ -765,12 +805,16 @@ export class Room {
     if (stream && !previous) this.approvedOverflow = confirmedOverflow;
     if (!stream) this.approvedOverflow = false;
     this.capture = stream;
+    this.refreshIncoming();
+    this.update();
     if (!stream) this.send({ type: 'sharing', sharing: false });
     const results = await this.syncPeers();
     if (stream && this.captureRevision === revision && !this.stopped && results.some(({ status }) => status === 'rejected')) {
       this.capture = previous?.getVideoTracks().some((track) => track.readyState === 'live') ? previous : null;
       await this.syncPeers();
       if (!this.capture) this.send({ type: 'sharing', sharing: false });
+      this.refreshIncoming();
+      this.update();
       throw new Error('failed to attach capture');
     }
     this.refreshOutgoing();

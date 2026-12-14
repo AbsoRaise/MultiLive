@@ -124,7 +124,7 @@ export function RoomPage({ session, localAccess, onLeave }: { session: Session; 
         </div>
       </section>}
       <div className="workspace">
-        <ShareStage room={connection} shares={state.shares} chat={state.online ? state.chat : undefined} danmaku={danmaku} self={self} local={local} shareCount={shareCount}
+        <ShareStage room={connection} shares={state.shares} focusedShare={state.focusedShare} chat={state.online ? state.chat : undefined} danmaku={danmaku} self={self} local={local} shareCount={shareCount}
           nativeSharing={nativeSharing} overflowCount={overflowCount} alone={members.length < 2} onNotice={setNotice}
           onDiagnostics={(memberId) => setDiagnostics({ memberId })} playbackVolume={playbackVolume} tunnelMinutes={tunnelMinutes}/>
         <RoomSidebar panelRef={sidebar} tab={tab} onTab={setTab} members={members} selfId={session.memberId}

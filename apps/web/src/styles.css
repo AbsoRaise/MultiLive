@@ -86,6 +86,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 .stage-title h2, .layout-toggle { flex: none; }
 .stage-content { min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 10px; }
 .stage-content.has-previews { grid-template-columns: minmax(0, 1fr) clamp(130px, 15vw, 204px); }
+.stage-content.thumbnails-collapsed { grid-template-columns: minmax(0, 1fr) 38px; }
 .stage-title > svg { color: #526f9b; }
 .stage-title h2, .preview-heading h3 { margin: 0; font-size: 15px; font-weight: 660; }
 .stage-title > span, .tab-count { padding: 3px 6px; border-radius: 5px; background: #eaf0fb; color: #44628b; font-size: 10px; }
@@ -153,8 +154,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
 
 .preview-section { min-width: 0; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); background: #edf2f9; border: 1px solid var(--line); border-radius: 12px; }
 .preview-heading { display: grid; gap: 3px; padding: 10px 9px 8px; border-bottom: 1px solid var(--line); }
+.preview-heading-actions { display: flex; align-items: center; justify-content: flex-end; gap: 5px; }
+.thumbnail-collapse-button, .thumbnail-rail-handle { min-width: 30px; min-height: 28px; display: inline-flex; align-items: center; justify-content: center; gap: 5px; border: 1px solid var(--line); border-radius: 7px; color: #526a8a; background: var(--surface); cursor: pointer; }
+.thumbnail-collapse-button:hover, .thumbnail-rail-handle:hover { color: #274bbf; border-color: #8ea7e8; background: #f0f5ff; }
+.thumbnail-rail-handle { min-width: 0; width: 38px; height: 100%; flex-direction: column; border-radius: 10px; background: #edf2f9; writing-mode: vertical-rl; }
+.thumbnail-rail-handle span { font-size: 11px; }
 .preview-heading h3 { font-size: 13px; }
-.preview-heading > span { color: var(--muted); font-size: 10px; }
+.preview-heading-actions > span { color: var(--muted); font-size: 10px; }
+.preview-section.is-collapsed { display: block; border: 0; background: none; }
+.preview-section.is-collapsed .preview-heading { display: block; height: 100%; padding: 0; border: 0; }
+.preview-section.is-collapsed .preview-heading-actions { height: 100%; }
+.thumbnail-collapse-button:focus-visible, .thumbnail-rail-handle:focus-visible { outline: 2px solid #3659c7; outline-offset: 2px; }
 .thumbnails { min-height: 0; display: flex; flex-direction: column; gap: 8px; padding: 8px; overflow-y: auto; overscroll-behavior: contain; }
 .thumbnail { flex: none; padding: 4px 4px 7px; min-width: 0; color: var(--text); text-align: left; display: grid; gap: 4px; background: var(--surface); border: 1px solid var(--line); border-radius: 8px; transition: background .16s, border-color .16s; }
 .thumbnail:hover, .thumbnail-current { border-color: #6f8fe9; background: #f0f5ff; }
@@ -340,12 +350,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, a:focus-visible
   .workspace { flex: 1 0 auto; grid-template-columns: minmax(0, 1fr); align-content: start; }
   .stage, .stage-content { grid-template-rows: auto; }
   .stage-content.has-previews { grid-template-columns: minmax(0, 1fr); }
+  .stage-content.thumbnails-collapsed { grid-template-columns: minmax(0, 1fr); }
+  .thumbnail-rail-handle { width: 100%; height: auto; min-height: 34px; flex-direction: row; writing-mode: horizontal-tb; }
   .stage-empty { min-height: clamp(175px, 37vw, 270px); }
   .players-multi { overflow: visible; }
   .players:not(.players-multi) .player:not(:fullscreen) .player-viewport { display: block; container-type: normal; flex: none; }
   .players:not(.players-multi) .player:not(:fullscreen) .player-media { --max-frame-height: min(62dvh, 540px); }
   .preview-section { grid-template-rows: auto auto; }
   .preview-heading { display: flex; align-items: center; justify-content: space-between; }
+  .preview-heading-actions { gap: 4px; }
+  .thumbnail-collapse-button { min-width: 28px; min-height: 26px; }
   .thumbnails { flex-direction: row; align-items: flex-start; overflow-x: auto; overflow-y: hidden; scrollbar-width: thin; }
   .thumbnail { flex-basis: clamp(120px, 27vw, 166px); }
   .thumb-art { --thumb-max-height: 100px; }

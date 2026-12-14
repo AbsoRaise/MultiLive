@@ -93,6 +93,7 @@ export class Peer {
   }
 
   get state() { return this.pc.connectionState; }
+  get sendFrameRateLimit() { return this.quality === 'off' ? undefined : limits[this.quality].fps; }
 
   private enqueue(task: () => Promise<void>) {
     const next = this.queue.then(async () => { if (!this.closed) await task(); });

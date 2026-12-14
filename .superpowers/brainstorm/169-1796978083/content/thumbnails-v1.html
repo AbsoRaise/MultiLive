@@ -1,0 +1,46 @@
+<h2>“全部画面”折叠后，你希望侧栏怎么呈现？</h2>
+<p class="subtitle">展开时的缩略图布局保持现有行为；选择收起后的视觉形态。</p>
+
+<div class="split">
+  <div class="mockup">
+    <div class="mockup-header">方案 A · 整列折叠</div>
+    <div class="mockup-body" style="padding:12px;background:#111820;color:#e8edf1">
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) 42px;gap:10px;min-height:210px">
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <div style="font-size:12px;color:#a9b4bd">房间 · 视频共享</div>
+          <div style="flex:1;min-height:150px;display:grid;place-items:center;background:#06090d;border:1px solid #29333c;color:#c9d2da">主画面 16:9</div>
+          <div style="font-size:11px;color:#9caab5">当前观看：Raise · 高清 1080p 30fps</div>
+        </div>
+        <button class="mock-button" onclick="toggleSelect(this)" data-choice="collapse-all" style="writing-mode:vertical-rl;border-color:#485963;background:#1f2b32;color:#f5f7f8;cursor:pointer">› 全部画面</button>
+      </div>
+      <p style="margin-top:10px;color:#a9b4bd;font-size:12px">收起后只留一条窄把手，主画面获得更多空间。</p>
+    </div>
+  </div>
+  <div class="mockup">
+    <div class="mockup-header">方案 B · 留标题栏</div>
+    <div class="mockup-body" style="padding:12px;background:#111820;color:#e8edf1">
+      <div style="display:grid;grid-template-columns:minmax(0,1fr) 150px;gap:10px;min-height:210px">
+        <div style="display:flex;flex-direction:column;gap:8px">
+          <div style="font-size:12px;color:#a9b4bd">房间 · 视频共享</div>
+          <div style="flex:1;min-height:150px;display:grid;place-items:center;background:#06090d;border:1px solid #29333c;color:#c9d2da">主画面 16:9</div>
+          <div style="font-size:11px;color:#9caab5">当前观看：Raise · 高清 1080p 30fps</div>
+        </div>
+        <div style="border-left:1px solid #33414a;padding-left:10px">
+          <button class="mock-button" onclick="toggleSelect(this)" data-choice="keep-header" style="width:100%;text-align:left;border-color:#485963;background:#1f2b32;color:#f5f7f8;cursor:pointer">⌄ 全部画面 · 3</button>
+          <div style="margin-top:10px;padding:10px;border:1px solid #33414a;color:#788791;font-size:11px;text-align:center">缩略内容隐藏<br>不显示列表</div>
+        </div>
+      </div>
+      <p style="margin-top:10px;color:#a9b4bd;font-size:12px">保留栏宽便于看到数量与展开入口，主画面扩大得少一些。</p>
+    </div>
+  </div>
+</div>
+
+<div class="section" style="margin-top:18px">
+  <h3>重要：隐藏列表时，媒体要怎么处理？</h3>
+  <p>隐藏缩略图和停止接收是两种不同的行为。停止接收可释放这台观看设备的下行带宽；若隐藏发生在共享者一侧，它不等于替其他访客释放各自的接收带宽。</p>
+  <div class="options" data-multiselect>
+    <div class="option" data-choice="pause-hidden" onclick="toggleSelect(this)"><div class="letter">1</div><div class="content"><h3>隐藏即暂停这些小画面（推荐）</h3><p>列表收起时，取消非主画面的订阅；重新展开时恢复。显式选择的主画面不暂停。</p></div></div>
+    <div class="option" data-choice="manual-pause" onclick="toggleSelect(this)"><div class="letter">2</div><div class="content"><h3>单独控制暂停</h3><p>收起只改变布局；另加“暂停后台画面”开关。行为更明确，但多一个控制项。</p></div></div>
+    <div class="option" data-choice="visual-only" onclick="toggleSelect(this)"><div class="letter">3</div><div class="content"><h3>只隐藏，不暂停媒体</h3><p>切换最轻，但继续占用当前设备接收带宽和解码资源。</p></div></div>
+  </div>
+</div>

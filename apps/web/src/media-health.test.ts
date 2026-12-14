@@ -33,7 +33,23 @@ describe('MediaHealth', () => {
     expect(health.sample(report(
       inbound(2_100, { bytesReceived: 120_000, packetsReceived: 150, packetsLost: 0 }),
       outbound(2_100, { bytesSent: 90_000, framesEncoded: 30, qualityLimitationReason: 'cpu' }),
-    ), 2_100)).toEqual({ inbound: 'good', outbound: 'bad', inboundBps: 400_000, outboundBps: 200_000 });
+    ), 2_100)).toEqual({ inbound: 'good', outbound: 'unknown', inboundBps: 400_000, outboundBps: 200_000 });
+  });
+
+  it.each(['cpu', 'bandwidth'])('checks real frame throughput before treating %s as bad', (reason) => {
+    const health = new MediaHealth();
+    const sample = (at: number, captured: number, encoded: number, cap = 30) => health.sample(report(
+      outbound(at, { ssrc: 1, mediaSourceId: 'source', framesEncoded: encoded, bytesSent: encoded * 1_000, qualityLimitationReason: reason }),
+      { id: 'source', type: 'media-source', kind: 'video', timestamp: at, frames: captured },
+    ), at, cap).outbound;
+
+    expect(sample(1_000, 0, 0)).toBe('unknown');
+    expect(sample(2_500, 45, 45)).toBe('good');
+    expect(sample(4_000, 51, 51)).toBe('unknown'); // Static content provides too few frames to diagnose.
+    expect(sample(5_500, 96, 66)).toBe('bad');
+    expect(sample(7_000, 141, 66)).toBe('bad'); // Capture continues even if encoding stalls completely.
+    expect(sample(8_500, 186, 81, 12)).toBe('unknown'); // The interval straddles a change of cap.
+    expect(sample(10_000, 231, 99, 12)).toBe('good'); // 12 fps is expected in this tier.
   });
 
   it('detects new Chrome-style UDP losses from local video RTP counters and recovers while total losses stay high', () => {

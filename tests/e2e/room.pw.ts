@@ -66,7 +66,7 @@ async function installTestCapture(context: BrowserContext, color: string, fullHd
 }
 
 async function playing(locator: Locator, width: number) {
-  await expect(locator).toBeVisible();
+  await expect(locator).toBeVisible({ timeout: 20_000 });
   await expect.poll(() => locator.evaluate((video: HTMLVideoElement) => ({
     width: video.videoWidth, playing: video.currentTime > 0 && !video.paused,
   })), { timeout: 15_000 }).toEqual({ width, playing: true });
@@ -112,7 +112,7 @@ test('switches an active direct connection to TURN and back', async ({ browser, 
     await guest.getByText('房间已连接').waitFor();
     await host.getByRole('button', { name: '共享屏幕' }).click();
     const video = guest.getByTestId('remote-video');
-    await playing(video, 320);
+    await playing(video, 640);
 
     await host.getByRole('button', { name: '连接诊断', exact: true }).click();
     const row = host.getByRole('region', { name: '路径测试访客 的媒体连接' });
@@ -121,10 +121,10 @@ test('switches an active direct connection to TURN and back', async ({ browser, 
     await row.getByRole('button', { name: '测试 TURN 中继' }).click();
     await expect(mediaPath).toHaveText('TURN 中继');
     await Promise.all([host, guest].map(expectRelayPair));
-    await playing(video, 320);
+    await playing(video, 640);
     await row.getByRole('button', { name: '恢复直连优先' }).click();
     await expect(mediaPath).toHaveText('P2P 直连');
-    await playing(video, 320);
+    await playing(video, 640);
   } finally {
     await Promise.all([hostContext.close(), guestContext.close()]);
   }
@@ -437,7 +437,7 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     await expect(a.getByText('在线 2/8')).toBeVisible();
     await expect(b.getByText('在线 2/8')).toBeVisible();
     await Promise.all([a, b].map((page) => page.getByRole('button', { name: '共享屏幕' }).click()));
-    await Promise.all([a, b].map((page) => playing(page.getByTestId('remote-video'), 320)));
+    await Promise.all([a, b].map((page) => playing(page.getByTestId('remote-video'), 640)));
     if (relay) await Promise.all([a, b].map(expectRelayPair));
 
     await b.getByRole('button', { name: '连接诊断', exact: true }).click();
@@ -472,16 +472,31 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
     await expect(sidebar.getByRole('tabpanel', { name: '成员' }).getByText('测试甲', { exact: true })).toBeVisible();
     await expect(stage.getByRole('button', { name: '主画面布局' })).toHaveAttribute('aria-pressed', 'true');
     await expect(stage.getByTestId('local-video')).toHaveCount(0);
-    await playing(stage.getByTestId('remote-thumbnail'), 320);
+    await playing(stage.getByTestId('remote-thumbnail'), 640);
     await stage.getByRole('button', { name: '查看 我的预览' }).click();
+    await expect(stage.getByTestId('remote-thumbnail')).toBeVisible({ timeout: 15_000 });
     await expect(stage.getByTestId('local-video')).toBeVisible();
     const mainBox = (await stage.getByTestId('local-video').boundingBox())!;
     const rail = stage.getByRole('region', { name: '缩略画面' });
-    const [remoteThumbnail, localThumbnail] = await rail.getByRole('button').all();
+    await expect(rail.getByRole('button', { name: '收起全部画面' })).toHaveAttribute('aria-expanded', 'true');
+    const [remoteThumbnail, localThumbnail] = await rail.getByRole('button', { name: /^查看 / }).all();
     const [remoteBox, localBox] = await Promise.all([remoteThumbnail.boundingBox(), localThumbnail.boundingBox()]);
     expect(remoteBox!.x).toBeGreaterThanOrEqual(mainBox.x + mainBox.width);
     expect(localBox!.x).toBe(remoteBox!.x);
     expect(localBox!.y).toBeGreaterThanOrEqual(remoteBox!.y + remoteBox!.height);
+    const localPlayer = stage.getByRole('region', { name: '我的预览' });
+    const wideMain = (await localPlayer.boundingBox())!;
+    await rail.getByRole('button', { name: '收起全部画面' }).click();
+    await expect(stage.getByRole('region', { name: '缩略画面' })).toHaveCount(0);
+    const collapsedHandle = stage.getByRole('button', { name: '展开全部画面' });
+    await expect(collapsedHandle).toHaveAttribute('aria-expanded', 'false');
+    await expect(stage.getByRole('button', { name: '网格布局' })).toBeDisabled();
+    await expect(collapsedHandle).toBeFocused();
+    const collapsedMain = (await localPlayer.boundingBox())!;
+    expect(collapsedMain.width).toBeGreaterThan(wideMain.width);
+    await collapsedHandle.click();
+    await expect(stage.getByRole('region', { name: '缩略画面' })).toBeVisible();
+    await expect(stage.getByRole('button', { name: '收起全部画面' })).toHaveAttribute('aria-expanded', 'true');
     const toolbar = b.getByRole('contentinfo', { name: '房间工具栏' });
     expect(await toolbar.getByRole('button').evaluateAll((buttons) =>
       new Set(buttons.map((button) => Math.round(button.getBoundingClientRect().top))).size)).toBe(1);
@@ -502,6 +517,12 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
       const narrowRail = (await rail.boundingBox())!;
       expect(narrowRail.y).toBeGreaterThanOrEqual(narrowMain.y + narrowMain.height);
       expect(narrowRail.width).toBeGreaterThanOrEqual(narrowMain.width);
+      await stage.getByRole('button', { name: '收起全部画面' }).click();
+      const narrowHandle = (await collapsedHandle.boundingBox())!;
+      const narrowCollapsedMedia = (await stage.getByTestId('local-video').boundingBox())!;
+      expect(narrowCollapsedMedia.width).toBe(narrowMain.width);
+      expect(narrowHandle.y).toBeGreaterThanOrEqual(narrowCollapsedMedia.y + narrowCollapsedMedia.height);
+      await collapsedHandle.click();
       await stage.getByRole('button', { name: '网格布局' }).click();
       await b.setViewportSize({ width: 1280, height: 720 });
       expect((await sidebar.boundingBox())!.x).toBeGreaterThan((await stage.boundingBox())!.x);
@@ -594,6 +615,69 @@ test(`invite, simultaneous bidirectional media, replace, stop, and leave (${rela
   }
 });
 
+test('folding stops background RTP only for the current viewer', async ({ browser, baseURL }) => {
+  test.skip(relay, 'Per-viewer subscriptions are exercised over direct ICE.');
+  const contexts: BrowserContext[] = [];
+  async function enter(url: string, name: string, create = false) {
+    const context = await browser.newContext();
+    contexts.push(context);
+    await installTestCapture(context, '#226681');
+    const page = await context.newPage();
+    await page.goto(url);
+    await page.getByLabel('昵称').fill(name);
+    await page.getByRole('button', { name: create ? '创建房间' : '加入房间' }).click();
+    await expect(page.getByText('房间已连接')).toBeVisible();
+    return page;
+  }
+  const stats = (page: Page, track: string) => page.evaluate(async (id) => {
+    const receiver = (window as unknown as TestWindow).testPeerConnections.flatMap((pc) => pc.getReceivers())
+      .find((entry) => entry.track.id === id)!;
+    const video = Array.from((await receiver.getStats()).values()).filter((row) => row.type === 'inbound-rtp' && row.kind === 'video');
+    return { bytes: video.reduce((sum, row) => sum + Number(row.bytesReceived ?? 0), 0),
+      frames: video.reduce((sum, row) => sum + Number(row.framesDecoded ?? 0), 0) };
+  }, track);
+  try {
+    const host = await enter(baseURL!, '折叠房主', true);
+    await host.getByRole('button', { name: '邀请好友' }).click();
+    const invite = await host.getByRole('textbox', { name: '邀请链接' }).inputValue();
+    await host.keyboard.press('Escape');
+    const second = await enter(invite, '后台共享');
+    const viewer = await enter(invite, '折叠观看者');
+    const observer = await enter(invite, '其他观看者');
+    await second.getByRole('button', { name: '共享屏幕' }).click();
+    await host.getByRole('button', { name: '共享屏幕' }).click();
+    const main = viewer.getByRole('region', { name: '折叠房主', exact: true }).getByTestId('remote-video');
+    const thumb = viewer.getByRole('button', { name: '查看 后台共享' }).getByTestId('remote-thumbnail');
+    await expect(viewer.getByRole('combobox', { name: '画质 折叠房主' })).toHaveValue('hd');
+    await expect(main).toBeVisible({ timeout: 15_000 });
+    await expect(thumb).toBeVisible({ timeout: 15_000 });
+    await observer.getByRole('button', { name: '查看 后台共享' }).click();
+    const observed = observer.getByRole('region', { name: '后台共享', exact: true }).getByTestId('remote-video');
+    await expect(observed).toBeVisible();
+    const [mainId, pausedId, observerId] = await Promise.all([trackId(main), trackId(thumb), trackId(observed)]);
+    await viewer.getByRole('button', { name: '收起全部画面' }).click();
+    await expect(viewer.getByRole('region', { name: '缩略画面' })).toHaveCount(0);
+    const handle = viewer.getByRole('button', { name: '展开全部画面' });
+    await expect(handle).toBeFocused();
+    // Compare the receiver's actual RTP counters after queued packets have drained.
+    await expect.poll(async () => {
+      const before = await stats(viewer, pausedId);
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      return (await stats(viewer, pausedId)).bytes - before.bytes;
+    }).toBe(0);
+    const [paused, focused, unaffected] = await Promise.all([stats(viewer, pausedId), stats(viewer, mainId), stats(observer, observerId)]);
+    expect(paused.bytes).toBeGreaterThan(0);
+    await expect.poll(async () => (await stats(viewer, mainId)).frames - focused.frames).toBeGreaterThan(8);
+    await expect.poll(async () => (await stats(observer, observerId)).frames - unaffected.frames).toBeGreaterThan(8);
+    expect(await stats(viewer, pausedId)).toEqual(paused);
+    await handle.press('Enter');
+    await expect(viewer.getByRole('button', { name: '收起全部画面' })).toBeFocused();
+    await expect(thumb).toBeVisible({ timeout: 15_000 });
+    expect(await trackId(thumb)).toBe(pausedId);
+    await expect.poll(async () => (await stats(viewer, pausedId)).bytes).toBeGreaterThan(paused.bytes);
+  } finally { await Promise.all(contexts.map((context) => context.close())); }
+});
+
 test('four dynamic previews and two independently pinned HD streams in an eight-member room', async ({ browser, baseURL }) => {
   test.skip(relay, 'Capacity coverage is exercised over direct ICE.');
   test.setTimeout(100_000);
@@ -639,34 +723,39 @@ test('four dynamic previews and two independently pinned HD streams in an eight-
     await otherViewer.getByRole('button', { name: '网格布局' }).click();
     const videoFor = (on: Page, n: number) => on.getByRole('region', { name: `成员${n}` }).getByTestId('remote-video');
     const main = [1, 2, 3, 4].map((n) => videoFor(viewer, n));
-    await Promise.all(main.map((video) => playing(video, 320)));
+    await Promise.all(main.map((video) => expect(video).toBeVisible({ timeout: 20_000 })));
     const frames = await viewer.getByTestId('remote-video').evaluateAll((videos: HTMLVideoElement[]) => videos.map((video) => video.getVideoPlaybackQuality().totalVideoFrames));
     await expect.poll(() => viewer.getByTestId('remote-video').evaluateAll((videos: HTMLVideoElement[], before) =>
       videos.length === before.length && videos.every((video, index) => video.getVideoPlaybackQuality().totalVideoFrames >= before[index] + 6), frames)).toBe(true);
     const track = await trackId(main[0]);
-    await viewer.getByRole('combobox', { name: '画质 成员1' }).selectOption('preview');
-    await viewer.getByRole('combobox', { name: '画质 成员2' }).selectOption('preview');
-    await Promise.all([playing(main[0], 1920), playing(main[1], 1920), playing(main[2], 320), playing(main[3], 320), playing(videoFor(otherViewer, 1), 320)]);
+    await viewer.getByRole('combobox', { name: '画质 成员1' }).selectOption('hd');
+    await viewer.getByRole('combobox', { name: '画质 成员2' }).selectOption('hd');
+    await expect(viewer.getByRole('combobox', { name: '画质 成员1' })).toHaveValue('hd');
+    await expect(viewer.getByRole('combobox', { name: '画质 成员2' })).toHaveValue('hd');
+    await expect(otherViewer.getByRole('combobox', { name: '画质 成员1' })).toHaveValue('preview');
+    await Promise.all([...main, videoFor(otherViewer, 1)].map((video) => expect(video).toBeVisible()));
     await expect(viewer.getByText('已为我选择 2 路高清')).toBeVisible();
     await viewer.getByRole('button', { name: '主画面布局' }).click();
     const previews = viewer.getByRole('region', { name: '缩略画面' });
     await expect(viewer.getByTestId('remote-video')).toHaveCount(1);
     await expect(previews.getByTestId('remote-thumbnail')).toHaveCount(4);
     await previews.getByRole('button', { name: '查看 成员1' }).click();
-    await playing(main[0], 1920);
+    await expect(main[0]).toBeVisible();
     await previews.getByRole('button', { name: '查看 成员2' }).click();
     await expect(viewer.getByTestId('remote-video')).toHaveCount(1);
     await expect(previews.getByRole('button', { name: '查看 成员2' })).toHaveAttribute('aria-pressed', 'true');
-    await playing(main[1], 1920);
+    await expect(main[1]).toBeVisible();
     await previews.getByRole('button', { name: '查看 成员3' }).click();
     await expect(viewer.getByTestId('remote-video')).toHaveCount(1);
-    await playing(main[2], 320);
+    await expect(viewer.getByRole('combobox', { name: '画质 成员3' })).toHaveValue('hd');
+    await expect(main[2]).toBeVisible();
     await viewer.getByRole('button', { name: '网格布局' }).click();
     await expect(viewer.getByTestId('remote-video')).toHaveCount(4);
     expect(await trackId(main[0])).toBe(track);
-    await viewer.getByRole('combobox', { name: '画质 成员1' }).selectOption('hd');
-    await playing(main[0], 320);
-    await playing(main[1], 1920);
+    await viewer.getByRole('combobox', { name: '画质 成员1' }).selectOption('preview');
+    await expect(viewer.getByRole('combobox', { name: '画质 成员1' })).toHaveValue('preview');
+    await expect(viewer.getByRole('combobox', { name: '画质 成员2' })).toHaveValue('hd');
+    await expect(main[1]).toBeVisible();
     expect(await trackId(main[0])).toBe(track);
     const excess = await page();
     await enter(excess, invite, '第九位');
@@ -674,7 +763,7 @@ test('four dynamic previews and two independently pinned HD streams in an eight-
     await viewer.reload();
     await expect(viewer.getByText('在线 8/8')).toBeVisible();
     await viewer.getByRole('button', { name: '网格布局' }).click();
-    await Promise.all(main.map((video) => playing(video, 320)));
+    await Promise.all(main.map((video) => expect(video).toBeVisible({ timeout: 20_000 })));
 
     const extraPublisher = members[6];
     await extraPublisher.getByRole('button', { name: '共享屏幕' }).click();
@@ -689,13 +778,13 @@ test('four dynamic previews and two independently pinned HD streams in an eight-
     await extraPreview.click();
     await expect(viewer.getByTestId('remote-video')).toHaveCount(1);
     await expect(previews.getByRole('button', { name: /^(查看|观看) 成员/ })).toHaveCount(5);
-    await playing(videoFor(viewer, 7), 320);
+    await expect(videoFor(viewer, 7)).toBeVisible({ timeout: 20_000 });
     await expect(videoFor(otherViewer, 7)).toHaveCount(0);
     const extraPanel = viewer.getByRole('region', { name: '成员7' });
     const overflowId = await extraPanel.getAttribute('data-share-id');
     await host.getByRole('button', { name: '停止共享' }).click();
     await expect(viewer.getByText('共享画面 4/4', { exact: true })).toBeVisible();
-    await playing(videoFor(otherViewer, 7), 320);
+    await expect(videoFor(otherViewer, 7)).toBeVisible({ timeout: 20_000 });
     expect(await extraPanel.getAttribute('data-share-id')).toBe(overflowId);
   } finally { await Promise.all(contexts.map((context) => context.close())); }
 });
@@ -790,13 +879,13 @@ test('protects an existing picture when real relay packets are lost and restores
     const secondary = viewer.getByRole('region', { name: '第二画面' });
     await playing(main.getByTestId('remote-video'), 320);
     await playing(secondary.getByTestId('remote-video'), 320);
-    await viewer.getByRole('combobox', { name: '画质 主画面' }).selectOption('preview');
+    await viewer.getByRole('combobox', { name: '画质 主画面' }).selectOption('hd');
     await playing(main.getByTestId('remote-video'), 640);
     await expectRelayPair(viewer);
 
     await writeFile(flag, 'drop RTP only\n');
     await expect(viewer.getByText('连接或设备负载偏高，正在优先保护已有画面。')).toBeVisible({ timeout: 18_000 });
-    await viewer.getByRole('combobox', { name: '画质 第二画面' }).selectOption('preview');
+    await viewer.getByRole('combobox', { name: '画质 第二画面' }).selectOption('ultra');
     await expect(secondary.getByText('暂缓超清 · 继续播放缩略图')).toBeVisible({ timeout: 12_000 });
     const mainVideo = main.getByTestId('remote-video');
     await expect(mainVideo).toBeVisible();

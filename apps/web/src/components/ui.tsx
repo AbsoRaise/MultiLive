@@ -12,6 +12,8 @@ const icons = {
   chat: <path d="M21 11.5a8 8 0 0 1-8 8H5l1.2-3A8 8 0 1 1 21 11.5ZM9 11.5h6"/>,
   grid: <><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/></>,
   focus: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M16 4v16m0-8h5"/></>,
+  collapse: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M16 4v16m-7-5-3-3 3-3"/></>,
+  expand: <><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M16 4v16m-7-10 3 3-3 3"/></>,
   more: <><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></>,
   lock: <><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></>,
   unlock: <><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 7.5-2m-3.5 9v3"/></>,

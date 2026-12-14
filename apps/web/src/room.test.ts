@@ -108,6 +108,84 @@ afterEach(() => {
 });
 
 describe('room native browser routing', () => {
+  it('pauses non-focused remote shares while collapsed and restores saved quality preferences on expand', async () => {
+    const other: Member = { ...browser, id: 'c', name: '另一路共享', connectionId: 'other-browser', shareId: 'other-share' };
+    const socket = connect([self, browser, other]);
+    offer(socket, browser, browser.connectionId!);
+    offer(socket, other, other.connectionId!);
+    await vi.waitFor(() => expect(socket.sent.filter(({ type }) => type === 'signal')).toHaveLength(2));
+    for (const connection of connections) connection.markConnected();
+    const initial = socket.sent.filter((entry) => entry.type === 'subscribe');
+    expect(initial).toHaveLength(2);
+
+    room.setThumbnailMode(false, browser.shareId!);
+    expect(snapshot.shares.find(({ member }) => member.id === browser.id)?.wanted).toBe('hd');
+    expect(snapshot.shares.find(({ member }) => member.id === other.id)?.wanted).toBe('preview');
+    const focusedRequest = socket.sent.filter((entry) => entry.type === 'subscribe' && entry.to === browser.id).at(-1)!;
+    expect(focusedRequest).toHaveProperty('type', 'subscribe');
+    if (focusedRequest.type !== 'subscribe') throw new Error('Missing focus subscription');
+    socket.emit({ type: 'subscription', from: browser.id, fromConnectionId: browser.connectionId!, shareId: browser.shareId!,
+      requestId: focusedRequest.requestId, quality: 'hd' });
+
+    const backgroundRequest = initial.find(({ to }) => to === other.id)!;
+    socket.emit({ type: 'subscription', from: other.id, fromConnectionId: other.connectionId!, shareId: other.shareId!,
+      requestId: backgroundRequest.requestId, quality: 'preview' });
+    room.setThumbnailMode(true, browser.shareId!);
+    const paused = socket.sent.at(-1);
+    if (paused?.type !== 'subscribe') throw new Error('Missing pause subscription');
+    expect(paused).toMatchObject({ to: other.id, shareId: other.shareId, quality: 'off' });
+    expect(snapshot.shares.find(({ member }) => member.id === browser.id)?.wanted).toBe('hd');
+    expect(socket.sent.filter((entry) => entry.type === 'subscribe' && entry.to === browser.id).at(-1)).toEqual(focusedRequest);
+
+    room.setThumbnailMode(false, browser.shareId!);
+    const resumed = socket.sent.at(-1);
+    if (resumed?.type !== 'subscribe') throw new Error('Missing resume subscription');
+    expect(resumed).toMatchObject({ to: other.id, shareId: other.shareId, quality: 'preview' });
+    socket.emit({ type: 'subscription', from: other.id, fromConnectionId: other.connectionId!, shareId: other.shareId!,
+      requestId: paused.requestId, quality: 'off' });
+    expect(snapshot.shares.find(({ member }) => member.id === other.id)).toMatchObject({ applied: 'preview', pending: true });
+    socket.emit({ type: 'subscription', from: other.id, fromConnectionId: other.connectionId!, shareId: other.shareId!,
+      requestId: resumed.requestId, quality: 'preview' });
+    expect(snapshot.shares.find(({ member }) => member.id === other.id)?.applied).toBe('preview');
+    expect(snapshot.shares.find(({ member }) => member.id === browser.id)?.wanted).toBe('hd');
+  });
+
+  it('moves the collapsed focus when its remote share ends', async () => {
+    const other: Member = { ...browser, id: 'c', name: '另一路共享', connectionId: 'other-browser', shareId: 'other-share' };
+    const socket = connect([self, browser, other]);
+    offer(socket, browser, browser.connectionId!);
+    offer(socket, other, other.connectionId!);
+    await vi.waitFor(() => expect(socket.sent.filter(({ type }) => type === 'signal')).toHaveLength(2));
+    for (const connection of connections) connection.markConnected();
+    room.setThumbnailMode(true, browser.shareId!);
+    expect(socket.sent.at(-1)).toMatchObject({ to: other.id, quality: 'off' });
+    socket.emit({ type: 'members', version: 2, members: [self, other] });
+    expect(socket.sent.at(-1)).toMatchObject({ type: 'subscribe', to: other.id, shareId: other.shareId, quality: 'hd' });
+    expect(snapshot.shares.find(({ member }) => member.id === other.id)?.wanted).toBe('hd');
+  });
+
+  it('keeps the existing collapsed focus on new shares and returns to it after fullscreen', async () => {
+    const owner: Member = { ...host, roomOwner: true };
+    const socket = connect([self, browser]);
+    connections[0].markConnected();
+    room.setThumbnailMode(true, null);
+    expect(snapshot.focusedShare).toBe(browser.shareId);
+    socket.emit({ type: 'members', version: 2, members: [self, browser, owner] });
+    connections[1].markConnected();
+    expect(snapshot.focusedShare).toBe(browser.shareId);
+    expect(socket.sent.some((message) => message.type === 'subscribe' && message.to === owner.id)).toBe(false);
+    room.setFullscreenShare(owner.shareId);
+    expect(snapshot.focusedShare).toBe(owner.shareId);
+    expect(socket.sent).toContainEqual(expect.objectContaining({ type: 'subscribe', to: owner.id, quality: 'ultra' }));
+    room.setFullscreenShare(null);
+    expect(snapshot.focusedShare).toBe(browser.shareId);
+    expect(socket.sent).toContainEqual(expect.objectContaining({ type: 'subscribe', to: owner.id, quality: 'off' }));
+    room.setThumbnailMode(false, null);
+    expect(snapshot.focusedShare).toBe(owner.shareId);
+    room.setThumbnailMode(false, null, true);
+    expect(snapshot.focusedShare).toBeNull();
+  });
+
   it('disables relay-only test when the room has no TURN server', () => {
     connect([self, browser]);
     const connection = connections[0];
